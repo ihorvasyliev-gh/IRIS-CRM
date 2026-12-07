@@ -1,18 +1,35 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { duplicateQuery, findIrisDuplicates, findIrisRegistrations, irisFormInfo, isStrongMatch, openIrisIntervention, phoneTail } from '../extension/lib.js';
+import {
+  duplicateQuery,
+  findIrisDuplicates,
+  findIrisRegistrations,
+  irisFormInfo,
+  isStrongMatch,
+  openIrisIntervention,
+  openIrisInterventionForRecord,
+  openIrisNewForm,
+  openIrisRecord,
+  phoneTail,
+} from '../extension/lib.js';
 
 // An individual's form in IRIS: labelled fields over contact attributes, and the contacts IRIS would return.
-function fakeForm({ labels, rows = [], id = '', formType = 1 }) {
+function fakeForm({ labels, rows = [], id = '', formType = 1, primaryName = '' }) {
   const queries = [];
-  const controls = labels.map(([label, name]) => ({
+  const controls = labels.map(([label, name, value = '']) => ({
     getLabel: () => label,
-    getAttribute: () => (name ? { getName: () => name } : null),
+    getAttribute: () => (name ? { getName: () => name, getValue: () => value } : null),
   }));
   const Xrm = {
     Page: {
       ui: { controls: { get: () => controls }, getFormType: () => formType },
-      data: { entity: { getEntityName: () => 'contact', getId: () => id } },
+      data: {
+        entity: {
+          getEntityName: () => 'contact',
+          getId: () => id,
+          getPrimaryAttributeValue: () => primaryName,
+        },
+      },
       getAttribute: () => null,
     },
     Utility: {
@@ -50,15 +67,24 @@ test('phone tail and the query from a student', () => {
   assert.equal(duplicateQuery({ first_name: 'A', dob: 'junk' }).dob, '');
 });
 
-test('which form is open', async () => {
+test('which form is open (including recordId and recordName)', async () => {
   assert.equal((await inPage(undefined, () => irisFormInfo())).kind, 'none');
-  assert.deepEqual(await inPage(fakeForm({ labels: INDIVIDUAL }).Xrm, () => irisFormInfo()), { kind: 'individual', isNew: true, entity: 'contact' });
-  const intervention = fakeForm({ labels: [['Action', 'a'], ['Intervention Type', 'b']], formType: 2 }).Xrm;
-  assert.deepEqual(await inPage(intervention, () => irisFormInfo()), { kind: 'intervention', isNew: false, entity: 'contact' });
+  assert.equal((await inPage({}, () => irisFormInfo())).kind, 'page');
+  assert.deepEqual(await inPage(fakeForm({ labels: INDIVIDUAL }).Xrm, () => irisFormInfo()), {
+    kind: 'individual', isNew: true, entity: 'contact', recordId: '', recordName: '',
+  });
+  const savedInd = fakeForm({ labels: INDIVIDUAL, id: '{ABC-123}', formType: 2, primaryName: 'Anna Kowalska' }).Xrm;
+  assert.deepEqual(await inPage(savedInd, () => irisFormInfo()), {
+    kind: 'individual', isNew: false, entity: 'contact', recordId: 'abc-123', recordName: 'Anna Kowalska',
+  });
+  const intervention = fakeForm({ labels: [['Action', 'a'], ['Intervention Type', 'b']], formType: 2, id: '{INT-1}' }).Xrm;
+  assert.deepEqual(await inPage(intervention, () => irisFormInfo()), {
+    kind: 'intervention', isNew: false, entity: 'contact', recordId: 'int-1', recordName: '',
+  });
   assert.equal((await inPage(fakeForm({ labels: [['Name', 'n']] }).Xrm, () => irisFormInfo())).kind, 'other');
 });
 
-test('duplicates: searched by the form\'s own fields, matched and linked', async () => {
+test('duplicates: searched by the form\'s own fields, matched, linked, and flags current open record', async () => {
   const rows = [
     { contactid: 'c1', fullname: 'Anna Kowalska', firstname: 'Anna', lastname: 'Kowalska', emailaddress1: 'ANNA@x.ie', mobilephone: '087 123 4567', birthdate: '1990-04-23' },
     { contactid: 'c2', fullname: 'Anna Kowalska', firstname: 'Anna', lastname: 'Kowalska', emailaddress1: 'other@x.ie', mobilephone: '0861111111', birthdate: '1985-01-01' },
@@ -71,14 +97,29 @@ test('duplicates: searched by the form\'s own fields, matched and linked', async
   assert.equal(queries.length, 1);
   assert.match(queries[0], /^contact\?\$select=contactid,fullname,firstname,lastname,emailaddress1,mobilephone,birthdate&/);
   assert.match(queries[0], /emailaddress1 eq 'anna@x\.ie' or contains\(mobilephone,'1234567'\) or contains\(mobilephone,'123 4567'\) or \(firstname eq 'Anna' and lastname eq 'Kowalska'\)/);
-  assert.deepEqual(result.matches.map((m) => [m.name, m.why]), [
-    ['Anna Kowalska', ['email', 'phone', 'name', 'date of birth']],
-    ['Anna Kowalska', ['name']],
+  assert.deepEqual(result.matches.map((m) => [m.name, m.why, m.isCurrent, m.entity]), [
+    ['Anna Kowalska', ['email', 'phone', 'name', 'date of birth'], false, 'contact'],
+    ['Anna Kowalska', ['name'], false, 'contact'],
+    ['This form', ['name'], true, 'contact'],
   ]);
   assert.equal(result.matches[0].url, 'https://sicap.crm4.dynamics.com/main.aspx?appid=app-1&pagetype=entityrecord&etn=contact&id=c1');
+  assert.deepEqual(result.schema, {
+    entity: 'contact',
+    f: { first: 'firstname', last: 'lastname', email: 'emailaddress1', phone: 'mobilephone', dob: 'birthdate' },
+  });
   assert.equal(isStrongMatch(result.matches[0]), true);
   assert.equal(isStrongMatch(result.matches[1]), false);
   assert.equal(isStrongMatch({ why: ['name', 'date of birth'] }), true);
+
+  // Also works from a non-form IRIS page when cached schema is passed.
+  const listPageXrm = {
+    Utility: Xrm.Utility,
+    WebApi: Xrm.WebApi,
+  };
+  const fromList = await inPage(listPageXrm, () => findIrisDuplicates(duplicateQuery(ANNA), result.schema));
+  assert.equal(fromList.ok, true);
+  assert.equal(fromList.matches.length, 3);
+  assert.ok(fromList.matches.every((m) => m.isCurrent === false));
 });
 
 test('duplicates: quotes escaped, no form, not an individual form, IRIS error', async () => {
@@ -121,11 +162,37 @@ async function withFetch(fetch, fn) {
   }
 }
 
+test('openIrisRecord & openIrisNewForm navigate inside IRIS', async () => {
+  const form = individualForm();
+  assert.deepEqual(await inPage(form.Xrm, () => openIrisRecord('contact', '{C99}')), { ok: true });
+  assert.deepEqual(form.opened[0], { entityName: 'contact', entityId: 'C99' });
+  assert.deepEqual(await inPage(form.Xrm, () => openIrisRecord('contact', '')), { ok: false, error: 'missing-id' });
+  assert.deepEqual(await inPage(undefined, () => openIrisRecord('contact', 'C99')), { ok: false, error: 'no-iris' });
+
+  assert.deepEqual(await inPage(form.Xrm, () => openIrisNewForm('contact')), { ok: true });
+  assert.deepEqual(form.opened[1], { entityName: 'contact' });
+});
+
 test('new intervention from an individual: the known table, linked to the individual', async () => {
   const form = individualForm();
   const result = await inPage(form.Xrm, () => openIrisIntervention('sic_intervention', { first: 'anna', last: 'KOWALSKA' }));
   assert.deepEqual(result, { ok: true, entity: 'sic_intervention', name: 'Anna Kowalska' });
   assert.deepEqual(form.opened, [{ entityName: 'sic_intervention', createFromEntity: { entityType: 'contact', id: 'C1', name: 'Anna Kowalska' } }]);
+});
+
+test('new intervention directly from any IRIS page via openIrisInterventionForRecord', async () => {
+  const form = individualForm({ relationships: ['sic_individualintervention'] });
+  const listPageXrm = { Utility: form.Xrm.Utility, Navigation: form.Xrm.Navigation };
+  const direct = await inPage(listPageXrm, () => openIrisInterventionForRecord('sic_intervention', 'contact', '{C1}', 'Anna Kowalska'));
+  assert.deepEqual(direct, { ok: true, entity: 'sic_intervention', name: 'Anna Kowalska' });
+  assert.deepEqual(form.opened[0], { entityName: 'sic_intervention', createFromEntity: { entityType: 'contact', id: 'C1', name: 'Anna Kowalska' } });
+
+  // Also looks up the intervention table when unknown.
+  const discovered = await withFetch(form.fetch, () =>
+    inPage(listPageXrm, () => openIrisInterventionForRecord(null, 'contact', 'C1', 'Anna Kowalska')));
+  assert.equal(discovered.ok, true);
+  assert.equal(discovered.entity, 'sic_individualintervention');
+  assert.deepEqual(await inPage(undefined, () => openIrisInterventionForRecord('x', 'contact', 'C1', 'A')), { ok: false, error: 'no-iris' });
 });
 
 test('new intervention: the table looked up among those pointing at individuals', async () => {
@@ -171,7 +238,7 @@ function registrationForm({ individual = { id: '{C1}', name: 'Anna Kowalska', en
   return { Xrm, queries };
 }
 
-test('registrations: an earlier "Reg" one-to-one of the same individual is found', async () => {
+test('registrations: an earlier "Reg" one-to-one of the same individual is found (and reusable via cached schema)', async () => {
   const rows = [
     { sic_interventionid: 'i1', sic_notes: 'Reg', sic_date: '2026-03-12' },
     { sic_interventionid: 'i2', sic_notes: 'Outcome: working', sic_date: '2026-06-01' },
@@ -182,9 +249,18 @@ test('registrations: an earlier "Reg" one-to-one of the same individual is found
   assert.equal(result.ok, true);
   assert.equal(result.name, 'Anna Kowalska');
   assert.equal(queries[0], 'sic_intervention?$select=sic_interventionid,sic_type,sic_notes,sic_date&$filter=_sic_individualid_value eq C1 and sic_type eq 7&$top=20');
-  assert.deepEqual(result.matches.map((m) => m.notes), ['Reg', 'registration meeting']);
+  assert.deepEqual(result.matches.map((m) => [m.id, m.entity, m.notes]), [
+    ['i1', 'sic_intervention', 'Reg'],
+    ['i3', 'sic_intervention', 'registration meeting'],
+  ]);
   assert.equal(result.matches[0].date, '2026-03-12');
   assert.match(result.matches[0].url, /etn=sic_intervention&id=i1$/);
+
+  // Also works from any IRIS page using the cached schema + individualId.
+  const listPageXrm = { Utility: Xrm.Utility, WebApi: Xrm.WebApi };
+  const cached = await inPage(listPageXrm, () => findIrisRegistrations('contact', result.schema, 'C1'));
+  assert.equal(cached.ok, true);
+  assert.equal(cached.matches.length, 2);
 });
 
 test('registrations: no individual on the form, unknown table, not an intervention', async () => {

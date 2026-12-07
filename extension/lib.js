@@ -1,4 +1,4 @@
-// Pure helpers shared by the side panel and the tests.
+// Pure helpers and self-contained IRIS page functions shared by the side panel and tests.
 
 /** Characters that would break a PostgREST `or=(...)` filter. */
 const UNSAFE = /[,()%*\\"]/g;
@@ -32,7 +32,7 @@ export function buildSearchFilter(query) {
 }
 
 /**
- * The search box applied to people already loaded (the "working" list):
+ * The search box applied to people already loaded (working / course queues):
  * the same rule as `buildSearchFilter`, every word must be in some field.
  */
 export function matchesSearch(student, query) {
@@ -121,19 +121,31 @@ const STATUS_CHANGE = ['Has there been a change of status or progression outcome
 /**
  * Fields for the IRIS "New Individual Intervention" form.
  * 'registration': the one-to-one registration meeting, dated on the student's
- * first course registration. 'course': only the start of a course intervention.
+ * first course registration.
+ * 'course': Action (year of `courseDate`, else current year), staff,
+ * Labour market related course, and Date of Intervention when `courseDate` is given.
  */
-export function interventionFields(kind, firstRegisteredAt, today = new Date(), staffName = '') {
-  const date = localDateParts(firstRegisteredAt);
-  const action = actionField(kind === 'registration' && date ? date[0] : today.getFullYear());
+export function interventionFields(kind, firstRegisteredAt, today = new Date(), staffName = '', courseDate = null) {
+  const regDate = localDateParts(firstRegisteredAt);
+  const parsedCourse = courseDate ? (parseIsoDate(courseDate) || localDateParts(courseDate)) : null;
+  const year = kind === 'registration'
+    ? (regDate ? regDate[0] : today.getFullYear())
+    : (parsedCourse ? parsedCourse[0] : today.getFullYear());
+  const action = actionField(year);
   const staff = staffField(staffName);
 
-  if (kind === 'course') return [action, staff, typeField('Labour market related course')];
+  if (kind === 'course') {
+    const fields = [action, staff, typeField('Labour market related course')];
+    if (parsedCourse) {
+      fields.push({ key: 'intervention_date', labels: ['Date of Intervention'], names: [], type: 'date', value: parsedCourse });
+    }
+    return fields;
+  }
   return [
     action,
     staff,
     typeField('One-to-one meeting'),
-    { key: 'intervention_date', labels: ['Date of Intervention'], names: [], type: 'date', value: date },
+    { key: 'intervention_date', labels: ['Date of Intervention'], names: [], type: 'date', value: regDate },
     supportField('Career guidance'),
     { key: 'case_notes', labels: ['Case Notes'], names: [], type: 'text', value: 'Reg' },
     { key: 'personal_plan', labels: ['Personal Plan Agreed'], names: [], type: 'boolean', value: true },
@@ -141,8 +153,20 @@ export function interventionFields(kind, firstRegisteredAt, today = new Date(), 
   ];
 }
 
-/** The "Current Economic Status" record for a CRM employment type. */
-export const ECONOMIC_STATUS = { full_time: 'Employed - Full-Time', part_time: 'Employed - Part-Time' };
+/** Human-readable labels for the CRM employment_type values. */
+export const EMPLOYMENT_LABELS = {
+  full_time: 'Full-time',
+  part_time: 'Part-time',
+  self_employed: 'Self-employed',
+  ce_tus: 'CE / TUS',
+};
+
+/** The "Current Economic Status" record name in IRIS for a CRM employment type. */
+export const ECONOMIC_STATUS = {
+  full_time: 'Employed - Full-Time',
+  part_time: 'Employed - Part-Time',
+  self_employed: 'Self-Employed',
+};
 
 /** The two lists of the outcome that the panel shows and IRIS decides. */
 const occupationField = (value) => ({ key: 'occupation', labels: ['Occupational group'], names: [], type: 'option', value, recheck: true });
@@ -187,25 +211,48 @@ export function monthName(value) {
  * 'Outcome: working part-time since March 2026 (“Lidl warehouse”)'.
  */
 export function outcomeNote({ text, startDate, employmentType }) {
-  const hours = { full_time: ' full-time', part_time: ' part-time' }[employmentType] || '';
+  const verb = {
+    full_time: 'working full-time',
+    part_time: 'working part-time',
+    self_employed: 'self-employed',
+    ce_tus: 'working on CE / TUS',
+  }[employmentType] || 'working';
   const since = monthName(startDate);
   const where = String(text || '').trim();
-  return `Outcome: working${hours}${since ? ` since ${since}` : ''}${where ? ` (“${where}”)` : ''}`;
+  return `Outcome: ${verb}${since ? ` since ${since}` : ''}${where ? ` (“${where}”)` : ''}`;
 }
 
 /**
  * Fields for an intervention that records a job outcome: a one-to-one career
  * guidance meeting, status change "Yes", the economic status, then the
  * Employment block that IRIS opens for it.
- * Dates are 'YYYY-MM-DD'; `occupation` and `contract` are option texts chosen
- * in the panel ('' leaves the field for the person); `text` is the person's
- * own answer about where they work and `answeredAt` when they gave it: the
- * Action is the one of that year.
+ * Dates are 'YYYY-MM-DD'; `occupation`, `contract`, `economicStatus` and
+ * `caseNotes` come from the panel (`economicStatus` overrides the default
+ * mapping from `employmentType`; `caseNotes` overrides the generated line).
  */
-export function outcomeFields({ interventionDate, startDate, occupation, contract, employmentType, text, answeredAt, staffName }, today = new Date()) {
+export function outcomeFields({
+  interventionDate,
+  startDate,
+  occupation,
+  contract,
+  employmentType,
+  text,
+  answeredAt,
+  staffName,
+  economicStatus,
+  caseNotes,
+}, today = new Date()) {
   const date = parseIsoDate(interventionDate);
   const answered = localDateParts(answeredAt);
-  const status = ECONOMIC_STATUS[employmentType];
+  const status = String(economicStatus || '').trim() || ECONOMIC_STATUS[employmentType] || '';
+  const search = status
+    ? (status === 'Employed - Full-Time' || status === 'Employed - Part-Time'
+      ? 'Employed'
+      : status === 'Self-Employed' ? 'Self' : status)
+    : '';
+  const note = caseNotes !== undefined && String(caseNotes).trim()
+    ? String(caseNotes).trim()
+    : outcomeNote({ text, startDate, employmentType });
   return [
     actionField((answered || date || [today.getFullYear()])[0]),
     staffField(staffName),
@@ -213,17 +260,41 @@ export function outcomeFields({ interventionDate, startDate, occupation, contrac
     supportField('Career guidance'),
     { key: 'intervention_date', labels: ['Date of Intervention'], names: [], type: 'date', value: date },
     // Notes already typed on the form are not replaced.
-    { key: 'case_notes', labels: ['Case Notes'], names: [], type: 'text', value: outcomeNote({ text, startDate, employmentType }), keepExisting: true },
+    { key: 'case_notes', labels: ['Case Notes'], names: [], type: 'text', value: note, keepExisting: true },
     { key: 'status_change', labels: STATUS_CHANGE, names: [], type: 'option', value: 'Yes' },
     // IRIS shows the Employment block once the status says "employed": give its rules a moment.
     {
       key: 'economic_status', labels: ['Current Economic Status'], names: [], type: 'lookup',
-      value: status ? { name: status, match: 'same', search: 'Employed' } : null, pauseMs: 400,
+      value: status ? { name: status, match: 'same', search } : null, pauseMs: 400,
     },
     { key: 'employment_start', labels: ['Employment Start Date'], names: [], type: 'date', value: parseIsoDate(startDate), recheck: true },
     occupationField(occupation || null),
     contractField(contract || null),
   ];
+}
+
+/** Best date ('YYYY-MM-DD') for a CRM course enrollment: completed → confirmed → invited → ''. */
+export function courseDateOf(enrollment) {
+  if (!enrollment) return '';
+  for (const field of ['completed_date', 'confirmed_date', 'invited_date']) {
+    const parts = parseIsoDate(enrollment[field]);
+    if (parts) return isoDate(parts);
+  }
+  return '';
+}
+
+const ENROLLMENT_RANK = { completed: 0, confirmed: 1, invited: 2, requested: 3, withdrawn: 4, rejected: 5 };
+
+/** Sorts a student's enrollments most actionable first (completed → confirmed → invited → requested), newest date first. */
+export function sortEnrollments(rows) {
+  return [...(rows || [])].sort((a, b) => {
+    const ra = a.status in ENROLLMENT_RANK ? ENROLLMENT_RANK[a.status] : 9;
+    const rb = b.status in ENROLLMENT_RANK ? ENROLLMENT_RANK[b.status] : 9;
+    if (ra !== rb) return ra - rb;
+    const da = courseDateOf(a) || String(a.created_at || '').slice(0, 10);
+    const db = courseDateOf(b) || String(b.created_at || '').slice(0, 10);
+    return db.localeCompare(da);
+  });
 }
 
 /** What to type into the IRIS "Auto Address" box: the Eircode, else the address. */
@@ -448,6 +519,42 @@ export async function fillIrisForm(fields, readOnly = false) {
 }
 
 /**
+ * Runs inside the IRIS page (main world). Reads active record names for a lookup
+ * field (e.g. "Current Economic Status") so the panel can offer IRIS's own choices.
+ */
+export async function readIrisLookupOptions(labels) {
+  const Xrm = window.Xrm;
+  const page = Xrm && Xrm.Page;
+  if (!page || !page.ui || !page.ui.controls || !Xrm.WebApi || !Xrm.Utility) {
+    return { ok: false, error: 'no-form' };
+  }
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const wanted = (labels || []).map(norm);
+  const controls = (page.ui.controls.get() || []).filter((c) =>
+    typeof c.getAttribute === 'function' && typeof c.getLabel === 'function' && c.getAttribute());
+  const control = controls.find((c) => wanted.includes(norm(c.getLabel())));
+  if (!control) return { ok: false, error: 'not-found' };
+  const entity = (control.getEntityTypes && control.getEntityTypes()[0]) || null;
+  if (!entity) return { ok: false, error: 'no-entity' };
+  try {
+    const meta = await Xrm.Utility.getEntityMetadata(entity, []);
+    const select = `?$select=${meta.PrimaryIdAttribute},${meta.PrimaryNameAttribute}&$top=100`;
+    let rows;
+    try {
+      rows = (await Xrm.WebApi.retrieveMultipleRecords(entity, `${select}&$filter=statecode eq 0`)).entities;
+    } catch (e) {
+      rows = (await Xrm.WebApi.retrieveMultipleRecords(entity, select)).entities;
+    }
+    const options = [...new Set((rows || [])
+      .map((r) => String(r[meta.PrimaryNameAttribute] || '').trim())
+      .filter(Boolean))];
+    return { ok: true, options };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
+/**
  * Runs in every frame of the IRIS tab: the Auto Address box lives in its own
  * frame. Types the query so IRIS shows its suggestions, then picks the
  * suggestion when there is exactly one. With several, the person picks.
@@ -554,53 +661,75 @@ export function isStrongMatch(match) {
 /**
  * Runs inside the IRIS page (main world). Says which kind of form is open:
  * 'individual' (has First Name and Last Name), 'intervention' (has Intervention
- * Type), 'other' for any other form, 'none' when no form is open.
+ * Type), 'other' for any other form, 'page' for IRIS without a form, 'none' when not IRIS.
+ * Also reports `recordId` (lowercase GUID without braces) and `recordName` when available.
  */
 export function irisFormInfo() {
   const Xrm = window.Xrm;
-  const page = Xrm && Xrm.Page;
-  if (!page || !page.ui || !page.ui.controls || !page.data || !page.data.entity) return { kind: 'none' };
+  if (!Xrm) return { kind: 'none' };
+  const page = Xrm.Page;
+  // IRIS without a form: a list, a dashboard.
+  if (!page || !page.ui || !page.ui.controls || !page.data || !page.data.entity) return { kind: 'page' };
   const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  const labels = new Set((page.ui.controls.get() || [])
-    .filter((c) => typeof c.getLabel === 'function')
-    .map((c) => norm(c.getLabel())));
+  const controls = (page.ui.controls.get() || []).filter((c) => typeof c.getLabel === 'function');
+  const labels = new Set(controls.map((c) => norm(c.getLabel())));
   let kind = 'other';
   if (labels.has('interventiontype')) kind = 'intervention';
   else if (labels.has('firstname') && labels.has('lastname')) kind = 'individual';
   const isNew = typeof page.ui.getFormType === 'function' && page.ui.getFormType() === 1;
-  return { kind, isNew, entity: page.data.entity.getEntityName() };
+  const rawId = typeof page.data.entity.getId === 'function' ? page.data.entity.getId() : '';
+  const recordId = String(rawId || '').replace(/[{}]/g, '').toLowerCase();
+  let recordName = '';
+  try {
+    if (typeof page.data.entity.getPrimaryAttributeValue === 'function') {
+      recordName = String(page.data.entity.getPrimaryAttributeValue() || '').trim();
+    }
+  } catch (e) {
+    // Ignore while the form is still initialising.
+  }
+  if (!recordName && kind === 'individual') {
+    const valOf = (want) => {
+      const c = controls.find((x) => norm(x.getLabel()) === want && typeof x.getAttribute === 'function' && x.getAttribute());
+      const a = c && c.getAttribute();
+      return a && typeof a.getValue === 'function' ? String(a.getValue() || '').trim() : '';
+    };
+    recordName = `${valOf('firstname')} ${valOf('lastname')}`.trim();
+  }
+  return { kind, isNew, entity: page.data.entity.getEntityName(), recordId, recordName };
 }
 
 /**
- * Runs inside the IRIS page (main world), on an individual's form. Looks for
- * other individuals with the same email, the same phone (its last 7 digits) or
- * the same first and last name. The fields are found by their labels on the
- * open form, so their names never have to be guessed.
+ * Runs inside the IRIS page (main world). Looks for individuals with the same
+ * email, the same phone (last 7 digits) or the same first and last name.
+ * Field names are learnt from an open individual form or reused via `cached`.
+ * Each match includes `id`, `entity`, `isCurrent` (true when it is the record
+ * currently open in IRIS), `url`, and `why`.
  */
-export async function findIrisDuplicates(person) {
+export async function findIrisDuplicates(person, cached = null) {
   const Xrm = window.Xrm;
-  const page = Xrm && Xrm.Page;
-  if (!page || !page.ui || !page.ui.controls || !page.data || !page.data.entity || !Xrm.WebApi || !Xrm.Utility) {
-    return { ok: false, error: 'no-form' };
-  }
+  if (!Xrm || !Xrm.WebApi || !Xrm.Utility) return { ok: false, error: 'no-form' };
+  const page = Xrm.Page;
+  const onForm = Boolean(page && page.ui && page.ui.controls && page.data && page.data.entity);
   const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  const controls = (page.ui.controls.get() || []).filter((c) =>
-    typeof c.getAttribute === 'function' && typeof c.getLabel === 'function' && c.getAttribute());
+  const controls = onForm ? (page.ui.controls.get() || []).filter((c) =>
+    typeof c.getAttribute === 'function' && typeof c.getLabel === 'function' && c.getAttribute()) : [];
   const attrName = (labels) => {
     const wanted = labels.map(norm);
     const control = controls.find((c) => wanted.includes(norm(c.getLabel())));
     return control ? control.getAttribute().getName() : null;
   };
-  const f = {
+  let f = {
     first: attrName(['First Name']),
     last: attrName(['Last Name']),
     email: attrName(['Email']),
     phone: attrName(['Mobile No.', 'Mobile No', 'Mobile Phone']),
     dob: attrName(['Date of Birth']),
   };
-  if (!f.first || !f.last) return { ok: false, error: 'not-individual' };
+  let entity = f.first && f.last ? page.data.entity.getEntityName() : '';
+  // Away from an individual's form, the field names learnt on one earlier are used.
+  if (!entity && cached && cached.entity && cached.f && cached.f.first && cached.f.last) ({ entity, f } = cached);
+  if (!entity) return { ok: false, error: onForm ? 'not-individual' : 'no-form' };
   try {
-    const entity = page.data.entity.getEntityName();
     const meta = await Xrm.Utility.getEntityMetadata(entity, []);
     const odata = (text) => `'${String(text).replace(/'/g, "''")}'`;
     const ors = [];
@@ -611,11 +740,13 @@ export async function findIrisDuplicates(person) {
       ors.push(`contains(${f.phone},${odata(`${person.phoneTail.slice(0, 3)} ${person.phoneTail.slice(3)}`)})`);
     }
     if (person.first && person.last) ors.push(`(${f.first} eq ${odata(person.first)} and ${f.last} eq ${odata(person.last)})`);
-    if (!ors.length) return { ok: true, matches: [] };
+    if (!ors.length) return { ok: true, matches: [], schema: { entity, f } };
     const columns = [...new Set([meta.PrimaryIdAttribute, meta.PrimaryNameAttribute, ...Object.values(f).filter(Boolean)])];
     const found = await Xrm.WebApi.retrieveMultipleRecords(entity, `?$select=${columns.join(',')}&$filter=${ors.join(' or ')}&$top=10`);
 
-    const currentId = String(page.data.entity.getId() || '').replace(/[{}]/g, '').toLowerCase();
+    const currentId = onForm && typeof page.data.entity.getId === 'function'
+      ? String(page.data.entity.getId() || '').replace(/[{}]/g, '').toLowerCase()
+      : '';
     const digits = (s) => String(s || '').replace(/\D/g, '');
     // A date-only field comes back as "1990-04-23"; a date-time one as a moment, read in local time.
     const day = (v) => {
@@ -629,7 +760,6 @@ export async function findIrisDuplicates(person) {
     const base = ctx && ctx.getClientUrl ? ctx.getClientUrl() : location.origin;
     const appId = new URLSearchParams(location.search).get('appid');
     const matches = found.entities
-      .filter((r) => String(r[meta.PrimaryIdAttribute]).toLowerCase() !== currentId)
       .map((r) => {
         const dob = f.dob ? day(r[f.dob]) : '';
         const why = [];
@@ -637,8 +767,11 @@ export async function findIrisDuplicates(person) {
         if (person.phoneTail && f.phone && digits(r[f.phone]).endsWith(person.phoneTail)) why.push('phone');
         if (norm(r[f.first]) === norm(person.first) && norm(r[f.last]) === norm(person.last)) why.push('name');
         if (person.dob && dob === person.dob) why.push('date of birth');
-        const id = r[meta.PrimaryIdAttribute];
+        const id = String(r[meta.PrimaryIdAttribute] || '').replace(/[{}]/g, '');
         return {
+          id,
+          entity,
+          isCurrent: Boolean(currentId && id.toLowerCase() === currentId),
           name: r[meta.PrimaryNameAttribute] || `${r[f.first] || ''} ${r[f.last] || ''}`.trim(),
           email: f.email ? r[f.email] || '' : '',
           phone: f.phone ? r[f.phone] || '' : '',
@@ -648,10 +781,25 @@ export async function findIrisDuplicates(person) {
         };
       })
       .filter((m) => m.why.some((w) => w !== 'date of birth'));
-    return { ok: true, matches };
+    return { ok: true, matches, schema: { entity, f } };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }
+}
+
+/**
+ * Runs inside any IRIS page (main world). Navigates to an existing record
+ * inside the current IRIS tab without spawning a slow new browser tab.
+ */
+export function openIrisRecord(entity, id) {
+  const Xrm = window.Xrm;
+  if (!Xrm || !Xrm.Navigation || typeof Xrm.Navigation.openForm !== 'function') return { ok: false, error: 'no-iris' };
+  const cleanId = String(id || '').replace(/[{}]/g, '');
+  if (!entity || !cleanId) return { ok: false, error: 'missing-id' };
+  // The promise settles only when the opened form is closed, so it is not awaited.
+  Promise.resolve(Xrm.Navigation.openForm({ entityName: entity, entityId: cleanId }))
+    .catch((e) => console.error('CRM → IRIS: could not open record', e));
+  return { ok: true };
 }
 
 /**
@@ -670,7 +818,7 @@ export async function openIrisIntervention(interventionEntity, expected) {
     return { ok: false, error: 'no-form' };
   }
   // Letters without accents, so "Zoë" and "Zoe" are the same name.
-  const norm = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const norm = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const controls = (page.ui.controls.get() || []).filter((c) =>
     typeof c.getAttribute === 'function' && typeof c.getLabel === 'function' && c.getAttribute());
   const valueOf = (label) => {
@@ -717,6 +865,41 @@ export async function openIrisIntervention(interventionEntity, expected) {
 }
 
 /**
+ * Runs inside any IRIS page (main world). Opens a new Individual Intervention
+ * directly linked to a known individual record (found via duplicate lookup),
+ * without requiring the individual's form to be open first.
+ */
+export async function openIrisInterventionForRecord(interventionEntity, individualEntity, individualId, individualName) {
+  const Xrm = window.Xrm;
+  if (!Xrm || !Xrm.Navigation || typeof Xrm.Navigation.openForm !== 'function') {
+    return { ok: false, error: 'no-iris' };
+  }
+  const id = String(individualId || '').replace(/[{}]/g, '');
+  if (!individualEntity || !id) return { ok: false, error: 'missing-individual' };
+  let entity = interventionEntity;
+  if (!entity) {
+    try {
+      const ctx = Xrm.Utility.getGlobalContext();
+      const url = `${ctx.getClientUrl()}/api/data/v9.2/EntityDefinitions(LogicalName='${individualEntity}')/OneToManyRelationships?$select=ReferencingEntity`;
+      const response = await fetch(url, { headers: { Accept: 'application/json', 'OData-MaxVersion': '4.0', 'OData-Version': '4.0' } });
+      const names = [...new Set(((await response.json()).value || []).map((r) => r.ReferencingEntity))];
+      const end = names.filter((n) => /intervention$/i.test(n));
+      const found = end.length ? end : names.filter((n) => /intervention/i.test(n));
+      if (found.length === 1) entity = found[0];
+    } catch (e) {
+      // Fall through to unknown-entity.
+    }
+  }
+  if (!entity) return { ok: false, error: 'unknown-entity' };
+  const name = String(individualName || '').trim();
+  Promise.resolve(Xrm.Navigation.openForm({
+    entityName: entity,
+    createFromEntity: { entityType: individualEntity, id, name },
+  })).catch((e) => console.error('CRM → IRIS: could not open a new intervention', e));
+  return { ok: true, entity, name };
+}
+
+/**
  * Runs inside any IRIS page (main world). Opens an empty form for a new record
  * of `entity`, the way IRIS's own "New" does. Does not wait for it: the panel watches.
  */
@@ -730,48 +913,65 @@ export function openIrisNewForm(entity) {
 }
 
 /**
- * Runs inside the IRIS page (main world), on an intervention form whose
- * individual is already set (as it is when opened from the individual's form).
- * Finds that individual's other interventions that look like a registration:
- * Intervention Type "One-to-one meeting" and Case Notes starting with "Reg".
- * Answers { ok: false, error: 'no-individual' } when the form has no individual yet.
+ * Runs inside the IRIS page (main world). Finds an individual's interventions
+ * that look like a registration: Intervention Type "One-to-one meeting" and
+ * Case Notes starting with "Reg".
+ * On an intervention form the individual and the field names come from the
+ * form (its individual must be set, as it is when opened from the individual's
+ * form). Elsewhere `cached` (the `schema` of an earlier answer) and
+ * `individualId` are used. Answers { ok: false, error } when neither is there.
  */
-export async function findIrisRegistrations(individualEntity) {
+export async function findIrisRegistrations(individualEntity, cached = null, individualId = '') {
   const Xrm = window.Xrm;
-  const page = Xrm && Xrm.Page;
-  if (!page || !page.ui || !page.ui.controls || !page.data || !page.data.entity || !Xrm.WebApi || !Xrm.Utility) {
-    return { ok: false, error: 'no-form' };
-  }
+  if (!Xrm || !Xrm.WebApi || !Xrm.Utility) return { ok: false, error: 'no-form' };
+  const page = Xrm.Page;
+  const onForm = Boolean(page && page.ui && page.ui.controls && page.data && page.data.entity);
   const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  const controls = (page.ui.controls.get() || []).filter((c) =>
-    typeof c.getAttribute === 'function' && typeof c.getLabel === 'function' && c.getAttribute());
+  const controls = onForm ? (page.ui.controls.get() || []).filter((c) =>
+    typeof c.getAttribute === 'function' && typeof c.getLabel === 'function' && c.getAttribute()) : [];
   const attrOf = (label) => {
     const control = controls.find((c) => norm(c.getLabel()) === norm(label));
     return control ? control.getAttribute() : null;
   };
+  let schema = null;
+  let who = null;
   const type = attrOf('Intervention Type');
   const notes = attrOf('Case Notes');
-  const date = attrOf('Date of Intervention');
-  if (!type || !notes) return { ok: false, error: 'not-intervention' };
-  const oneToOne = (type.getOptions() || []).find((o) => norm(o.text) === norm('One-to-one meeting'));
-  if (!oneToOne) return { ok: false, error: 'no-one-to-one' };
-
-  // The lookup that holds the individual: the one pointing at the individuals' table.
-  if (!individualEntity) return { ok: false, error: 'no-individual' };
-  const individual = controls.map((c) => c.getAttribute()).find((a) => {
-    const v = typeof a.getValue === 'function' ? a.getValue() : null;
-    return Array.isArray(v) && v[0] && v[0].entityType === individualEntity;
-  });
-  const who = individual && individual.getValue()[0];
-  if (!who || !who.id) return { ok: false, error: 'no-individual' };
+  if (type && notes) {
+    const oneToOne = (type.getOptions() || []).find((o) => norm(o.text) === norm('One-to-one meeting'));
+    if (!oneToOne) return { ok: false, error: 'no-one-to-one' };
+    const date = attrOf('Date of Intervention');
+    // The lookup that holds the individual: the one pointing at the individuals' table.
+    if (!individualEntity) return { ok: false, error: 'no-individual' };
+    const individual = controls.map((c) => c.getAttribute()).find((a) => {
+      const v = typeof a.getValue === 'function' ? a.getValue() : null;
+      return Array.isArray(v) && v[0] && v[0].entityType === individualEntity;
+    });
+    who = individual && individual.getValue()[0];
+    if (!who || !who.id) return { ok: false, error: 'no-individual' };
+    schema = {
+      entity: page.data.entity.getEntityName(),
+      individual: individual.getName(),
+      type: type.getName(),
+      oneToOne: oneToOne.value,
+      notes: notes.getName(),
+      date: date ? date.getName() : '',
+    };
+  } else if (cached && cached.entity && individualId) {
+    schema = cached;
+    who = { id: individualId, name: '' };
+  } else {
+    return { ok: false, error: onForm ? 'not-intervention' : 'no-form' };
+  }
   try {
-    const entity = page.data.entity.getEntityName();
-    const meta = await Xrm.Utility.getEntityMetadata(entity, []);
+    const meta = await Xrm.Utility.getEntityMetadata(schema.entity, []);
     const id = String(who.id).replace(/[{}]/g, '');
-    const columns = [meta.PrimaryIdAttribute, type.getName(), notes.getName(), date ? date.getName() : null].filter(Boolean);
-    const filter = `_${individual.getName()}_value eq ${id} and ${type.getName()} eq ${oneToOne.value}`;
-    const found = await Xrm.WebApi.retrieveMultipleRecords(entity, `?$select=${columns.join(',')}&$filter=${filter}&$top=20`);
-    const currentId = String(page.data.entity.getId() || '').replace(/[{}]/g, '').toLowerCase();
+    const columns = [meta.PrimaryIdAttribute, schema.type, schema.notes, schema.date].filter(Boolean);
+    const filter = `_${schema.individual}_value eq ${id} and ${schema.type} eq ${schema.oneToOne}`;
+    const found = await Xrm.WebApi.retrieveMultipleRecords(schema.entity, `?$select=${columns.join(',')}&$filter=${filter}&$top=20`);
+    const currentId = onForm && typeof page.data.entity.getId === 'function'
+      ? String(page.data.entity.getId() || '').replace(/[{}]/g, '').toLowerCase()
+      : '';
     const day = (v) => {
       if (!v) return '';
       const s = String(v);
@@ -784,13 +984,18 @@ export async function findIrisRegistrations(individualEntity) {
     const appId = new URLSearchParams(location.search).get('appid');
     const matches = found.entities
       .filter((r) => String(r[meta.PrimaryIdAttribute]).toLowerCase() !== currentId)
-      .filter((r) => /^\s*reg/i.test(String(r[notes.getName()] || '')))
-      .map((r) => ({
-        date: date ? day(r[date.getName()]) : '',
-        notes: String(r[notes.getName()] || '').trim().slice(0, 60),
-        url: `${base}/main.aspx?${appId ? `appid=${encodeURIComponent(appId)}&` : ''}pagetype=entityrecord&etn=${entity}&id=${r[meta.PrimaryIdAttribute]}`,
-      }));
-    return { ok: true, name: who.name || '', matches };
+      .filter((r) => /^\s*reg/i.test(String(r[schema.notes] || '')))
+      .map((r) => {
+        const recId = String(r[meta.PrimaryIdAttribute] || '').replace(/[{}]/g, '');
+        return {
+          id: recId,
+          entity: schema.entity,
+          date: schema.date ? day(r[schema.date]) : '',
+          notes: String(r[schema.notes] || '').trim().slice(0, 60),
+          url: `${base}/main.aspx?${appId ? `appid=${encodeURIComponent(appId)}&` : ''}pagetype=entityrecord&etn=${schema.entity}&id=${recId}`,
+        };
+      });
+    return { ok: true, name: who.name || '', matches, schema };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }

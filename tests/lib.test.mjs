@@ -3,19 +3,29 @@ import assert from 'node:assert/strict';
 import {
   autoAddressQuery,
   buildSearchFilter,
+  courseDateOf,
   fillIrisForm,
+  findIrisDuplicates,
+  findIrisRegistrations,
   formatDate,
   interventionFields,
+  irisFormInfo,
   isoDate,
   localDateParts,
   matchesSearch,
   monthName,
   monthStart,
+  openIrisIntervention,
+  openIrisInterventionForRecord,
+  openIrisNewForm,
+  openIrisRecord,
   outcomeFields,
   outcomeNote,
   outcomeOptionFields,
   parseIsoDate,
   parseTypedDate,
+  readIrisLookupOptions,
+  sortEnrollments,
   toIrisFields,
   toIrishLocalPhone,
   typeAutoAddress,
@@ -570,3 +580,100 @@ test('fill: no Action for the wanted year puts the newest and says so', async ()
     assert.equal('otherYear' in attrs.Action.value, false);
   });
 });
+
+test('course intervention with courseDate sets Action year and Date of Intervention', async () => {
+  const fields = interventionFields('course', null, new Date(2026, 9, 19), 'Vasyliev', '2025-11-14');
+  assert.deepEqual(fields.map((f) => f.key), ['action', 'staff', 'intervention_type', 'intervention_date']);
+  assert.equal(fields[0].value.preferYear, 2025);
+  assert.deepEqual(fields[3].value, [2025, 11, 14]);
+
+  const { attrs, Xrm } = fakeInterventionForm(TABLES);
+  await withPage({ Xrm }, async () => {
+    const result = await fillIrisForm(fields);
+    assert.ok(result.results.every((r) => r.status === 'filled'));
+    assert.equal(attrs.Action.value[0].id, 'a25');
+    const d = attrs['Date of Intervention'].value;
+    assert.deepEqual([d.getFullYear(), d.getMonth(), d.getDate()], [2025, 10, 14]);
+  });
+});
+
+test('outcomes: self_employed, ce_tus, custom Case Notes and custom Economic Status', async () => {
+  assert.equal(
+    outcomeNote({ text: 'Graphic design', startDate: '2026-04-01', employmentType: 'self_employed' }),
+    'Outcome: self-employed since April 2026 (“Graphic design”)',
+  );
+  assert.equal(
+    outcomeNote({ text: 'Community centre', startDate: '2026-05-01', employmentType: 'ce_tus' }),
+    'Outcome: working on CE / TUS since May 2026 (“Community centre”)',
+  );
+
+  const se = Object.fromEntries(outcomeFields({
+    ...OUTCOME, employmentType: 'self_employed', text: 'Bakery', caseNotes: 'Custom note here',
+  }).map((f) => [f.key, f.value]));
+  assert.deepEqual(se.economic_status, { name: 'Self-Employed', match: 'same', search: 'Self' });
+  assert.equal(se.case_notes, 'Custom note here');
+
+  const ce = Object.fromEntries(outcomeFields({
+    ...OUTCOME, employmentType: 'ce_tus', economicStatus: 'Community Employment',
+  }).map((f) => [f.key, f.value]));
+  assert.deepEqual(ce.economic_status, { name: 'Community Employment', match: 'same', search: 'Community Employment' });
+
+  // Fill Self-Employed into fakeOutcomeForm (which includes { id: 'se', name: 'Self-Employed' }).
+  const { attrs, Xrm, quick } = fakeOutcomeForm();
+  await withPage({ Xrm }, async () => {
+    const res = await fillIrisForm(quick(outcomeFields({ ...OUTCOME, employmentType: 'self_employed' })));
+    assert.equal(res.results.find((r) => r.key === 'economic_status').status, 'filled');
+    assert.equal(attrs['Current Economic Status'].value[0].id, 'se');
+  });
+});
+
+test('readIrisLookupOptions reads active record names for a lookup control', async () => {
+  const { Xrm } = fakeOutcomeForm();
+  await withPage({ Xrm }, async () => {
+    const res = await readIrisLookupOptions(['Current Economic Status']);
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.options, [
+      'Employed - Full-Time',
+      'Employed – Part-time',
+      'Unemployed - on Live Register',
+      'Self-Employed',
+    ]);
+    assert.deepEqual(await readIrisLookupOptions(['Nonexistent']), { ok: false, error: 'not-found' });
+  });
+});
+
+test('courseDateOf and sortEnrollments prioritize completed/confirmed and newest dates', () => {
+  assert.equal(courseDateOf({ completed_date: '2026-03-14', confirmed_date: '2026-03-01' }), '2026-03-14');
+  assert.equal(courseDateOf({ confirmed_date: '2026-04-02' }), '2026-04-02');
+  assert.equal(courseDateOf({ invited_date: '2026-02-10' }), '2026-02-10');
+  assert.equal(courseDateOf({ created_at: '2026-01-01T10:00:00Z' }), '');
+
+  const rows = [
+    { id: 'req', status: 'requested', created_at: '2026-05-01T00:00:00Z' },
+    { id: 'conf-old', status: 'confirmed', confirmed_date: '2026-02-01' },
+    { id: 'comp-new', status: 'completed', completed_date: '2026-04-10' },
+    { id: 'comp-old', status: 'completed', completed_date: '2026-01-10' },
+    { id: 'conf-new', status: 'confirmed', confirmed_date: '2026-04-20' },
+  ];
+  assert.deepEqual(sortEnrollments(rows).map((r) => r.id), ['comp-new', 'comp-old', 'conf-new', 'conf-old', 'req']);
+});
+
+test('all injected IRIS functions compile and run cleanly with zero outer closures', async () => {
+  const rebuilt = (fn) => new Function(`return (${fn.toString()})`)();
+  const { Xrm } = fakeOutcomeForm();
+  Xrm.Navigation = { openForm: () => new Promise(() => {}) };
+  Xrm.Page.data = { entity: { getEntityName: () => 'sic_intervention', getId: () => '{I1}', getPrimaryAttributeValue: () => '' } };
+  Xrm.Page.ui.getFormType = () => 2;
+
+  await withPage({ Xrm }, async () => {
+    assert.equal(rebuilt(irisFormInfo)().kind, 'intervention');
+    assert.equal((await rebuilt(readIrisLookupOptions)(['Current Economic Status'])).ok, true);
+    assert.equal(rebuilt(openIrisRecord)('contact', 'c1').ok, true);
+    assert.equal(rebuilt(openIrisNewForm)('contact').ok, true);
+    assert.equal((await rebuilt(openIrisInterventionForRecord)('sic_int', 'contact', 'c1', 'Anna')).ok, true);
+    assert.equal((await rebuilt(findIrisDuplicates)({ first: 'A', last: 'B' })).ok, false);
+    assert.equal((await rebuilt(findIrisRegistrations)('contact')).ok, false);
+    assert.equal((await rebuilt(openIrisIntervention)('sic_int', { first: 'A', last: 'B' })).ok, false);
+  });
+});
+

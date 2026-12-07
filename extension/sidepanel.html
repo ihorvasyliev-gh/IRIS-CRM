@@ -9,90 +9,326 @@
   <script src="config.js"></script>
   <script type="module" src="sidepanel.js"></script>
 </head>
-<body>
-  <header>
-    <strong>CRM → IRIS <small id="version" class="hint"></small></strong>
-    <span class="links">
-      <button id="open-settings" class="link" hidden aria-expanded="false" aria-controls="settings">Settings</button>
-      <button id="logout" class="link" hidden>Sign out</button>
-    </span>
+<body data-theme="system">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">C→I</span>
+      <span class="brand-title">CRM → IRIS</span>
+      <span id="version" class="ver"></span>
+    </div>
+    <div class="top-actions">
+      <button id="refresh-iris" type="button" class="icon-btn" hidden title="Refresh IRIS status &amp; duplicate check" aria-label="Refresh IRIS status">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.65 4.35A7.96 7.96 0 0 0 10 2a8 8 0 1 0 7.75 10h-1.66a6.4 6.4 0 1 1-1.6-6.51L12 8h6V2l-2.35 2.35Z" fill="currentColor"/></svg>
+      </button>
+      <button id="open-settings" type="button" class="icon-btn" hidden aria-expanded="false" aria-controls="settings" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 6.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Zm0 5.5a2 2 0 1 1 0-4 2 2 0 0 1 0 4Zm7.2-3.1-1.5-.3a5.9 5.9 0 0 0-.6-1.4l.9-1.3a.8.8 0 0 0-.1-1l-1.3-1.3a.8.8 0 0 0-1-.1l-1.3.9c-.4-.3-.9-.5-1.4-.6L10.6 2a.8.8 0 0 0-.8-.6H8.2a.8.8 0 0 0-.8.6l-.3 1.5c-.5.1-1 .3-1.4.6l-1.3-.9a.8.8 0 0 0-1 .1L2.1 4.6a.8.8 0 0 0-.1 1l.9 1.3c-.3.4-.5.9-.6 1.4L.8 8.6a.8.8 0 0 0-.6.8v1.8c0 .4.2.7.6.8l1.5.3c.1.5.3 1 .6 1.4l-.9 1.3a.8.8 0 0 0 .1 1l1.3 1.3c.3.3.7.3 1 .1l1.3-.9c.4.3.9.5 1.4.6l.3 1.5c.1.4.4.6.8.6h1.8c.4 0 .7-.2.8-.6l.3-1.5c.5-.1 1-.3 1.4-.6l1.3.9c.3.2.7.2 1-.1l1.3-1.3c.3-.3.3-.7.1-1l-.9-1.3c.3-.4.5-.9.6-1.4l1.5-.3c.4-.1.6-.4.6-.8V9.7c0-.4-.2-.7-.6-.8Z" fill="currentColor"/></svg>
+      </button>
+      <button id="logout" type="button" class="icon-btn" hidden title="Sign out" aria-label="Sign out">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 3H4.5A1.5 1.5 0 0 0 3 4.5v11A1.5 1.5 0 0 0 4.5 17H8v-1.5H4.5v-11H8V3Zm5.5 3-1 1 2.2 2.2H7v1.6h7.7L12.5 13l1 1 4-4-4-4Z" fill="currentColor"/></svg>
+      </button>
+    </div>
   </header>
 
-  <p id="update-banner" class="update-banner" hidden>
+  <div id="update-banner" class="update-banner" hidden>
     <span id="update-text"></span>
-    <button id="update-now" type="button">Update</button>
-  </p>
+    <button id="update-now" type="button" class="mini-btn primary">Update</button>
+  </div>
 
-  <section id="setup" hidden>
-    <h2>Connect to the CRM</h2>
-    <p class="hint">One-time setup. Both values are in Supabase → Project Settings → API (or in the CRM's <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_ANON_KEY</code>).</p>
-    <form id="setup-form">
-      <label>Supabase URL <input name="url" type="url" placeholder="https://xxxx.supabase.co" required /></label>
-      <label>Anon key <input name="key" type="text" required /></label>
-      <button type="submit">Save</button>
-    </form>
+  <!-- Setup screen -->
+  <section id="setup" class="auth-wrap" hidden>
+    <div class="card auth-card">
+      <h2>Connect to CCP CRM</h2>
+      <p class="hint">One-time setup. Find both values in Supabase → Project Settings → API (or <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_ANON_KEY</code>).</p>
+      <form id="setup-form">
+        <label class="field"><span>Supabase URL</span><input name="url" type="url" placeholder="https://xxxx.supabase.co" required /></label>
+        <label class="field"><span>Anon key</span><input name="key" type="text" required /></label>
+        <button type="submit" class="btn primary wide">Save connection</button>
+      </form>
+    </div>
   </section>
 
-  <section id="login" hidden>
-    <h2>Sign in with your CRM account</h2>
-    <form id="login-form">
-      <label>Email <input name="email" type="email" autocomplete="username" required /></label>
-      <label>Password <input name="password" type="password" autocomplete="current-password" required /></label>
-      <button type="submit">Sign in</button>
-      <p id="login-error" class="error" hidden></p>
-    </form>
-    <button id="reset-setup" class="link">Change CRM connection</button>
+  <!-- Login screen -->
+  <section id="login" class="auth-wrap" hidden>
+    <div class="card auth-card">
+      <h2>Sign in to CCP CRM</h2>
+      <p class="hint">Use the same email and password as in the CRM web app.</p>
+      <form id="login-form">
+        <label class="field"><span>Email</span><input name="email" type="email" autocomplete="username" required /></label>
+        <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required /></label>
+        <button type="submit" class="btn primary wide">Sign in</button>
+        <p id="login-error" class="error-banner" hidden></p>
+      </form>
+      <button id="reset-setup" type="button" class="link-btn">Change CRM connection</button>
+    </div>
   </section>
 
-  <section id="main" hidden>
-    <div id="settings" hidden>
-      <label>LDC Staff Member
-        <input id="set-staff" type="text" placeholder="You, the signed-in IRIS user" autocomplete="off" />
-      </label>
-      <p class="hint">Who Fill IRIS form and the intervention buttons put as the staff member. Type the name as IRIS shows it, a part of it is enough. Leave empty for yourself.</p>
+  <!-- Main authenticated workspace -->
+  <main id="main" class="app-main" hidden>
+    <div id="iris-bar" class="iris-bar" data-state="none">
+      <span class="iris-dot" aria-hidden="true"></span>
+      <span id="iris-text" class="iris-text">Checking IRIS…</span>
+      <button id="iris-switch" type="button" class="mini-btn" hidden>Switch →</button>
     </div>
 
-    <p id="iris-form" class="iris-form" hidden></p>
-
-    <input id="search" type="search" placeholder="Name, email, phone or Eircode" autofocus />
-    <label class="check"><input id="working-only" type="checkbox" /> Only people who are working</label>
-    <p id="search-state" class="hint"></p>
-    <ul id="results"></ul>
-
-    <div id="selected" hidden>
-      <h2 id="sel-name"></h2>
-      <dl id="sel-fields"></dl>
-      <div id="dup" class="dup" hidden></div>
-      <button id="fill" data-form="individual">Fill IRIS form</button>
-      <ul id="fill-report"></ul>
-
-      <h3>New Individual Intervention</h3>
-      <div class="buttons">
-        <button id="int-registration" data-form="intervention" title="Action, staff, one-to-one meeting on the first registration date, Career guidance, Reg, plan agreed, no status change">Registration</button>
-        <button id="int-course" data-form="intervention" title="Action, staff and Labour market related course; the rest by hand">Course</button>
+    <!-- Collapsible Settings Panel -->
+    <section id="settings" class="settings-panel" hidden aria-label="Settings">
+      <div class="settings-head">
+        <strong>Settings</strong>
+        <button id="close-settings" type="button" class="icon-sm" aria-label="Close settings">×</button>
       </div>
-      <ul id="int-report"></ul>
-
-      <h3>Job outcome</h3>
-      <p id="outcome-state" class="hint"></p>
-      <div id="outcome-form" hidden>
-        <p id="outcome-said"></p>
-        <label>Occupational group
-          <select id="out-occupation"></select>
+      <div class="settings-body">
+        <label class="field">
+          <span class="label-row">
+            <span>LDC Staff Member</span>
+            <span id="staff-saved" class="saved-tag" hidden>Saved</span>
+          </span>
+          <input id="set-staff" type="text" placeholder="Signed-in IRIS user (leave blank)" autocomplete="off" />
         </label>
-        <div id="out-chips" class="chips"></div>
-        <p id="out-why" class="hint"></p>
-        <div class="pair">
-          <label>Employment start <input id="out-start" type="text" inputmode="numeric" placeholder="dd/mm/yyyy" autocomplete="off" /></label>
-          <label>Contract type <select id="out-contract"></select></label>
+        <p class="hint-xs">Put on Fill IRIS form and intervention buttons. A unique part of the name is enough; leave blank to use your own IRIS account.</p>
+
+        <div class="settings-group">
+          <span class="field-label">Appearance</span>
+          <div class="segmented sm" id="theme-picker" role="radiogroup" aria-label="Theme">
+            <button type="button" data-theme-choice="system" aria-checked="true" role="radio">System</button>
+            <button type="button" data-theme-choice="light" aria-checked="false" role="radio">Light</button>
+            <button type="button" data-theme-choice="dark" aria-checked="false" role="radio">Dark</button>
+          </div>
         </div>
-        <p class="hint under">The CRM knows the month only, so the start is the 1st.</p>
-        <label>Date of intervention <input id="out-date" type="text" inputmode="numeric" placeholder="dd/mm/yyyy" autocomplete="off" /></label>
-        <button id="int-outcome" data-form="intervention" title="Action, staff, date, a case note, status change Yes, Current Economic Status, Employment Start Date, Occupational group and Contract Type">Fill job outcome</button>
+
+        <div class="settings-group">
+          <span class="field-label">Browser memory</span>
+          <p id="memory-summary" class="hint-xs"></p>
+          <div class="inline-actions">
+            <button id="clear-occ-memory" type="button" class="mini-btn">Clear occupations</button>
+            <button id="clear-outcome-ticks" type="button" class="mini-btn">Clear outcome ticks</button>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <span class="field-label">Keyboard shortcuts</span>
+          <dl class="shortcuts-grid">
+            <dt><kbd>/</kbd> or <kbd>Ctrl+K</kbd></dt><dd>Search people</dd>
+            <dt><kbd>↑</kbd> <kbd>↓</kbd> <kbd>Enter</kbd></dt><dd>Move &amp; select</dd>
+            <dt><kbd>Alt+←</kbd> <kbd>Alt+→</kbd></dt><dd>Previous / next in queue</dd>
+            <dt><kbd>Ctrl+Enter</kbd></dt><dd>Run active fill button</dd>
+            <dt><kbd>Esc</kbd></dt><dd>Back to list / close</dd>
+          </dl>
+        </div>
       </div>
-      <ul id="outcome-report"></ul>
-      <p id="outcome-done" class="hint" hidden><span id="outcome-done-text"></span> <button id="outcome-undo" class="link">Remove the tick</button></p>
-    </div>
-  </section>
+    </section>
+
+    <!-- VIEW A: List & Queue Explorer -->
+    <section id="view-list" class="view-list" aria-label="People list">
+      <div class="list-controls">
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M8.5 3a5.5 5.5 0 0 1 4.4 8.8l4 4-1.1 1.1-4-4A5.5 5.5 0 1 1 8.5 3Zm0 1.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z" fill="currentColor"/></svg>
+          <input id="search" type="text" placeholder="Name, email, phone or Eircode…" autocomplete="off" aria-controls="results" />
+          <span id="search-spin" class="spin-dot" hidden aria-hidden="true"></span>
+          <button id="search-clear" type="button" class="clear-btn" hidden aria-label="Clear search" title="Clear search">×</button>
+          <kbd id="search-kbd" class="search-kbd" aria-hidden="true">/</kbd>
+        </div>
+
+        <div class="segmented" id="mode-tabs" role="tablist" aria-label="People queues">
+          <button type="button" role="tab" data-mode="all" aria-selected="true">All</button>
+          <button type="button" role="tab" data-mode="working" aria-selected="false">Working <span id="working-badge" class="mode-badge" hidden></span></button>
+          <button type="button" role="tab" data-mode="courses" aria-selected="false">Courses</button>
+        </div>
+
+        <!-- Working Queue Sub-bar -->
+        <div id="working-bar" class="sub-bar" hidden>
+          <div class="progress-row">
+            <span id="working-progress-text" class="progress-label"></span>
+            <div class="progress-track" aria-hidden="true"><div id="working-progress-fill" class="progress-fill"></div></div>
+          </div>
+          <div class="pill-row" id="working-filters" role="group" aria-label="Working filter">
+            <button type="button" class="filter-pill active" data-wfilter="pending">To enter <span id="wf-pending"></span></button>
+            <button type="button" class="filter-pill" data-wfilter="done">Entered <span id="wf-done"></span></button>
+            <button type="button" class="filter-pill" data-wfilter="all">All <span id="wf-all"></span></button>
+          </div>
+        </div>
+
+        <!-- Courses Queue Sub-bar -->
+        <div id="courses-bar" class="sub-bar" hidden>
+          <select id="course-select" aria-label="Select course"></select>
+          <div class="course-filters-row">
+            <div class="pill-row" id="course-status-filters" role="group" aria-label="Enrollment status">
+              <button type="button" class="filter-pill active" data-cstatus="completed">Completed</button>
+              <button type="button" class="filter-pill" data-cstatus="confirmed">Confirmed</button>
+              <button type="button" class="filter-pill" data-cstatus="all">All</button>
+            </div>
+            <select id="course-session" class="compact-select" aria-label="Session date" hidden></select>
+          </div>
+        </div>
+      </div>
+
+      <p id="search-state" class="list-state"></p>
+      <div class="results-scroll">
+        <ul id="results" class="results" role="listbox" aria-label="People"></ul>
+        <div id="list-empty" class="empty-box" hidden></div>
+        <p id="list-footer" class="list-footer" hidden></p>
+      </div>
+    </section>
+
+    <!-- VIEW B: Selected Person Workspace -->
+    <section id="view-person" class="view-person" hidden aria-label="Selected person">
+      <nav class="person-nav" aria-label="Queue navigation">
+        <button id="back-to-list" type="button" class="nav-back">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 3.5 6 8l4.5 4.5-1 1L4 8l5.5-5.5 1 1Z" fill="currentColor"/></svg>
+          <span id="back-label">All people</span>
+        </button>
+        <div class="nav-right">
+          <button id="quick-search" type="button" class="icon-sm" title="Search people (/ or Ctrl+K)" aria-label="Search people">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8.5 3a5.5 5.5 0 0 1 4.4 8.8l4 4-1.1 1.1-4-4A5.5 5.5 0 1 1 8.5 3Zm0 1.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z" fill="currentColor"/></svg>
+          </button>
+          <div class="queue-stepper" id="queue-stepper">
+            <button id="prev-person" type="button" class="icon-sm" title="Previous person (Alt+←)" aria-label="Previous person">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 3.5 6 8l4.5 4.5-1 1L4 8l5.5-5.5 1 1Z" fill="currentColor"/></svg>
+            </button>
+            <span id="queue-pos" class="queue-pos"></span>
+            <button id="next-person" type="button" class="icon-sm" title="Next person (Alt+→)" aria-label="Next person">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5 10 8l-4.5 4.5 1 1L12 8 6.5 2.5l-1 1Z" fill="currentColor"/></svg>
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <div class="person-scroll">
+        <!-- Person Summary Card -->
+        <div class="card person-card">
+          <div class="person-top">
+            <span id="sel-avatar" class="avatar lg" aria-hidden="true"></span>
+            <div class="person-heading">
+              <h2 id="sel-name"></h2>
+              <div id="sel-badges" class="inline-badges"></div>
+            </div>
+          </div>
+          <div id="sel-facts" class="facts-grid"></div>
+          <div id="sel-missing" class="missing-row"></div>
+        </div>
+
+        <!-- Unified Action Tabs -->
+        <div class="action-tabs" id="action-tabs" role="tablist" aria-label="IRIS actions">
+          <button type="button" role="tab" data-tab="individual" aria-selected="true" aria-controls="panel-individual">
+            <span class="tab-dot" aria-hidden="true"></span>
+            <span>Individual</span>
+          </button>
+          <button type="button" role="tab" data-tab="interventions" aria-selected="false" aria-controls="panel-interventions">
+            <span class="tab-dot" aria-hidden="true"></span>
+            <span>Interventions</span>
+          </button>
+          <button type="button" role="tab" data-tab="outcome" aria-selected="false" aria-controls="panel-outcome">
+            <span class="tab-dot" aria-hidden="true"></span>
+            <span>Outcome</span>
+          </button>
+        </div>
+
+        <!-- TAB 1: Individual -->
+        <section id="panel-individual" class="tab-panel" role="tabpanel">
+          <div id="dup" class="dup-card" hidden></div>
+          <button id="fill" type="button" class="btn primary wide" data-action-btn data-label="Fill IRIS form">Fill IRIS form</button>
+          <ul id="fill-report" class="report"></ul>
+        </section>
+
+        <!-- TAB 2: Interventions (Registration & Course) -->
+        <section id="panel-interventions" class="tab-panel" role="tabpanel" hidden>
+          <div class="sub-card">
+            <div class="sub-head">
+              <h3>Registration meeting</h3>
+              <span id="reg-state" class="pill-state"></span>
+            </div>
+            <p id="reg-meta" class="sub-meta"></p>
+            <div id="reg-existing" class="existing-links" hidden></div>
+            <button id="int-registration" type="button" class="btn wide" data-action-btn data-label="Fill Registration" title="Action, staff, One-to-one meeting on first registration date, Career guidance, Reg, plan agreed, no status change">Fill Registration</button>
+          </div>
+
+          <div class="sub-card">
+            <div class="sub-head">
+              <h3>Course intervention</h3>
+              <span id="course-state" class="pill-state"></span>
+            </div>
+            <div id="student-courses" class="course-list"></div>
+            <label class="field compact-field">
+              <span>Date of intervention <small class="opt">(optional — sets Action year)</small></span>
+              <div class="input-with-btn">
+                <input id="course-date" type="text" inputmode="numeric" placeholder="dd/mm/yyyy" autocomplete="off" />
+                <button id="course-date-clear" type="button" class="inline-btn" hidden title="Clear date">×</button>
+              </div>
+            </label>
+            <button id="int-course" type="button" class="btn wide" data-action-btn data-label="Fill Course" title="Action, staff, Labour market related course, and Date of Intervention if set">Fill Course</button>
+          </div>
+
+          <ul id="int-report" class="report"></ul>
+        </section>
+
+        <!-- TAB 3: Job Outcome -->
+        <section id="panel-outcome" class="tab-panel" role="tabpanel" hidden>
+          <div id="outcome-empty" class="empty-box compact" hidden></div>
+
+          <div id="outcome-form" hidden>
+            <div id="outcome-said" class="outcome-hero"></div>
+
+            <label class="field">
+              <span>Occupational group</span>
+              <select id="out-occupation"></select>
+            </label>
+            <div id="out-chips" class="chips"></div>
+            <p id="out-why" class="hint-xs"></p>
+
+            <div class="field-pair">
+              <label class="field">
+                <span>Employment start</span>
+                <input id="out-start" type="text" inputmode="numeric" placeholder="dd/mm/yyyy" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>Contract type</span>
+                <select id="out-contract"></select>
+              </label>
+            </div>
+            <p class="hint-xs tight">CRM keeps the month only, so start defaults to the 1st.</p>
+
+            <div id="out-econ-wrap" class="field" hidden>
+              <label for="out-econ">Current Economic Status <small class="opt">(IRIS)</small></label>
+              <select id="out-econ"></select>
+              <p id="out-econ-hint" class="hint-xs"></p>
+            </div>
+
+            <label class="field">
+              <span>Date of intervention</span>
+              <div class="input-with-btn">
+                <input id="out-date" type="text" inputmode="numeric" placeholder="dd/mm/yyyy" autocomplete="off" />
+                <button id="out-date-today" type="button" class="inline-btn" title="Set to today">Today</button>
+              </div>
+            </label>
+
+            <div class="notes-box">
+              <div class="notes-head">
+                <span class="field-label">Case notes</span>
+                <div class="notes-actions">
+                  <button id="out-notes-reset" type="button" class="link-xs" hidden>Reset</button>
+                  <button id="out-notes-toggle" type="button" class="link-xs">Edit</button>
+                </div>
+              </div>
+              <p id="out-notes-preview" class="notes-preview"></p>
+              <textarea id="out-notes-input" class="notes-input" rows="2" hidden></textarea>
+            </div>
+
+            <button id="int-outcome" type="button" class="btn primary wide" data-action-btn data-label="Fill job outcome" title="Action, staff, date, case notes, status change Yes, Current Economic Status, Employment Start Date, Occupational group and Contract Type">Fill job outcome</button>
+          </div>
+
+          <div id="outcome-done" class="done-bar" hidden>
+            <span id="outcome-done-text"></span>
+            <div class="done-actions">
+              <button id="outcome-undo" type="button" class="link-xs">Remove tick</button>
+              <button id="outcome-next" type="button" class="mini-btn primary" hidden>Next unentered →</button>
+            </div>
+          </div>
+
+          <ul id="outcome-report" class="report"></ul>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

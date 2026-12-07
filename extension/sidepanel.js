@@ -1,7 +1,10 @@
 import {
   autoAddressQuery,
   buildSearchFilter,
+  courseDateOf,
   duplicateQuery,
+  ECONOMIC_STATUS,
+  EMPLOYMENT_LABELS,
   findIrisDuplicates,
   findIrisRegistrations,
   fillIrisForm,
@@ -9,16 +12,21 @@ import {
   interventionFields,
   irisFormInfo,
   isStrongMatch,
-  openIrisIntervention,
-  openIrisNewForm,
   isoDate,
   localDateParts,
   matchesSearch,
   monthName,
   monthStart,
+  openIrisIntervention,
+  openIrisInterventionForRecord,
+  openIrisNewForm,
+  openIrisRecord,
   outcomeFields,
+  outcomeNote,
   outcomeOptionFields,
   parseTypedDate,
+  readIrisLookupOptions,
+  sortEnrollments,
   toIrisFields,
   toIrishLocalPhone,
   typeAutoAddress,
@@ -33,6 +41,8 @@ import {
 
 const $ = (id) => document.getElementById(id);
 const COLUMNS = 'id, first_name, last_name, email, phone, address, eircode, dob, created_at';
+const OUTCOME_COLUMNS = 'is_working, started_month, field_of_work, employment_type, last_responded_at';
+const ENROLLMENT_COLUMNS = 'id, course_id, status, course_variant, invited_date, confirmed_date, completed_date, created_at';
 const FIELD_NAMES = {
   first_name: 'First Name',
   last_name: 'Last Name',
@@ -55,57 +65,160 @@ const FIELD_NAMES = {
   occupation: 'Occupational group',
   contract: 'Contract Type',
 };
-const OUTCOME_COLUMNS = 'is_working, started_month, field_of_work, employment_type, last_responded_at';
 
+const ENROLLMENT_STATUS_LABEL = {
+  completed: 'Completed',
+  confirmed: 'Confirmed',
+  invited: 'Invited',
+  requested: 'Requested',
+  withdrawn: 'Withdrawn',
+  rejected: 'Rejected',
+};
+
+const ENROLLMENT_STATUS_TONE = {
+  completed: 'ok',
+  confirmed: 'accent',
+  invited: 'warn',
+  requested: 'muted',
+  withdrawn: 'muted',
+  rejected: 'muted',
+};
+
+// ---------- App State ----------
 let client = null;
 let channel = null;
 let outcomeChannel = null;
-let students = [];
+let enrollmentChannel = null;
+
+// List & Queue state
+let listMode = 'all'; // 'all' | 'working' | 'courses'
+let workingFilter = 'pending'; // 'pending' | 'done' | 'all'
+let courses = [];
+let coursesLoaded = false;
+let selectedCourseId = '';
+let courseStatus = 'completed'; // 'completed' | 'confirmed' | 'all'
+let courseSession = ''; // '' or 'YYYY-MM-DD'
+
+let students = []; // Currently displayed queue
+let allHasMore = false;
+let workingAll = []; // Full working list (unfiltered by workingFilter/search)
+let cohortEnrollments = new Map(); // studentId -> matching enrollment in active course queue
+
+// Selection & Person Workspace state
+let activeView = 'list'; // 'list' | 'person'
 let selectedId = null;
-// Earliest course registration per student id, fetched on selection.
-const firstRegistered = new Map();
-// The outcome survey answer per student id: a row, null for none, undefined when it could not be read.
-const outcomes = new Map();
-// The Occupational group and Contract Type lists, as last read from an IRIS form.
-let irisLists = { occupation: null, contract: null };
-// Earlier choices: { [occupationKey(answer)]: { option, text } } and { full_time | part_time: option }.
+let currentStudent = null; // Cached so ticking or filtering never ejects the user mid-task
+let activeTab = 'individual'; // 'individual' | 'interventions' | 'outcome'
+let tabLockedByUser = false;
+let focusIndex = -1;
+
+// Per-student cached CRM & IRIS data
+const firstRegistered = new Map(); // studentId -> ISO string | null | undefined
+const studentEnrollments = new Map(); // studentId -> enrollment[] | undefined
+const outcomes = new Map(); // studentId -> row | null | undefined
+const dupChecks = new Map(); // studentId -> { state, matches, error, confirmed, stopped }
+const registrationsFound = new Map(); // studentId -> match[]
+const progress = new Map(); // studentId -> Set<step>
+const registrationConfirmed = new Set();
+
+// Course intervention draft (per selected student)
+let selectedEnrollmentId = '';
+let courseDateDraft = { iso: '', typed: '' };
+
+// Job outcome draft (per selected student)
+let draft = null;
+let notesEditing = false;
+
+// Learned IRIS metadata & user preferences
+let irisLists = { occupation: null, contract: null, economic_status: null };
 let occupationMemory = {};
 let contractMemory = {};
-// What "Fill job outcome" will send for the selected person.
-let draft = null;
-// When "Fill job outcome" last went through, per student id (an ISO time).
 let outcomeFilled = {};
-// The search lists only people who answered that they are working.
-let workingOnly = false;
-// The LDC Staff Member to put on interventions; '' is the signed-in IRIS user.
 let staffName = '';
-// The kind of IRIS form open in the active tab: { kind: 'individual' | 'intervention' | 'other' | 'none', isNew }.
-let formInfo = { kind: 'none' };
-// The table IRIS keeps interventions in, learnt from an intervention form or looked up once.
+let theme = 'system';
 let interventionEntity = '';
-// The table IRIS keeps individuals in, learnt from an individual's form.
 let individualEntity = '';
-// The IRIS duplicate check per student id: { state: 'checking' | 'done' | 'error', matches, error, confirmed, stopped }.
-const dupChecks = new Map();
+let individualSchema = null;
+let registrationSchema = null;
+
+// Active IRIS tab state
+let formInfo = { kind: 'none' };
+let pendingInfo = null;
+
+// Async/UI helpers
 let searchSeq = 0;
 let searchTimer = null;
+let staffTimer = null;
+let toastTimer = null;
+let actionBusy = false;
+let busyButton = null;
+let lastDuplicatesSig = '';
 
-function show(section) {
+// ---------- Screen & Theme Helpers ----------
+function showScreen(section) {
   for (const id of ['setup', 'login', 'main']) $(id).hidden = id !== section;
-  $('logout').hidden = section !== 'main';
-  $('open-settings').hidden = section !== 'main';
+  const inMain = section === 'main';
+  $('refresh-iris').hidden = !inMain;
+  $('open-settings').hidden = !inMain;
+  $('logout').hidden = !inMain;
 }
 
+function applyTheme(choice) {
+  theme = ['system', 'light', 'dark'].includes(choice) ? choice : 'system';
+  document.body.dataset.theme = theme;
+  for (const btn of $('theme-picker').querySelectorAll('button')) {
+    btn.setAttribute('aria-checked', String(btn.dataset.themeChoice === theme));
+  }
+}
+
+function showToast(text) {
+  const el = $('toast');
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 1900);
+}
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function initials(s) {
+  const letters = [s.first_name, s.last_name].map((n) => String(n || '').trim().charAt(0)).join('');
+  return letters.toUpperCase() || '?';
+}
+
+function fullName(s) {
+  return `${s.first_name || ''} ${s.last_name || ''}`.trim() || '(no name)';
+}
+
+function typedDate(iso) {
+  return { iso: iso || '', typed: formatDate(iso) };
+}
+
+function readDateInput(input) {
+  const raw = input.value;
+  const iso = parseTypedDate(raw);
+  return { iso, typed: raw };
+}
+
+const filledOn = (id) => formatDate(isoDate(localDateParts(outcomeFilled[id])));
+const answeredOn = (outcome) => formatDate(isoDate(localDateParts(outcome && outcome.last_responded_at)));
+
+function isIrisUrl(url) {
+  try {
+    return new URL(url).hostname.endsWith('.dynamics.com');
+  } catch (e) {
+    return false;
+  }
+}
+
+// ---------- Version & OneDrive Update Check ----------
 $('version').textContent = `v${chrome.runtime.getManifest().version}`;
 
-// Installed with "Load unpacked", the extension reads its files from a folder (for example one synced by
-// OneDrive), but the browser keeps running the version it loaded. When the folder holds a newer
-// manifest, offer to reload.
 async function checkForUpdate() {
   try {
     const onDisk = await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json();
     if (onDisk.version === chrome.runtime.getManifest().version) return;
-    $('update-text').textContent = `Version ${onDisk.version} is ready.`;
+    $('update-text').textContent = `Version ${onDisk.version} is ready in the extension folder.`;
     $('update-banner').hidden = false;
   } catch (error) {
     console.error(error);
@@ -115,27 +228,39 @@ $('update-now').addEventListener('click', () => chrome.runtime.reload());
 checkForUpdate();
 setInterval(checkForUpdate, 10 * 60 * 1000);
 
+// ---------- Startup & Auth ----------
 async function start() {
   const saved = await chrome.storage.local.get([
-    'supabaseUrl', 'supabaseKey', 'irisLists', 'occupationMemory', 'contractMemory', 'outcomeFilled', 'workingOnly', 'staffName', 'interventionEntity', 'individualEntity',
+    'supabaseUrl', 'supabaseKey', 'irisLists', 'occupationMemory', 'contractMemory', 'outcomeFilled',
+    'workingOnly', 'listMode', 'workingFilter', 'selectedCourseId', 'courseStatus', 'courseSession',
+    'staffName', 'theme', 'interventionEntity', 'individualEntity', 'individualSchema', 'registrationSchema',
   ]);
+  individualSchema = saved.individualSchema || null;
+  registrationSchema = saved.registrationSchema || null;
   interventionEntity = saved.interventionEntity || '';
   individualEntity = saved.individualEntity || '';
-  // A connection baked into config.js wins over the one typed in the setup form.
+  irisLists = { occupation: null, contract: null, economic_status: null, ...(saved.irisLists || {}) };
+  occupationMemory = saved.occupationMemory || {};
+  contractMemory = saved.contractMemory || {};
+  outcomeFilled = saved.outcomeFilled || {};
+  staffName = saved.staffName || '';
+  listMode = saved.listMode || (saved.workingOnly ? 'working' : 'all');
+  workingFilter = saved.workingFilter || 'pending';
+  selectedCourseId = saved.selectedCourseId || '';
+  courseStatus = saved.courseStatus || 'completed';
+  courseSession = saved.courseSession || '';
+
+  applyTheme(saved.theme || 'system');
+  $('set-staff').value = staffName;
+  syncModeUI();
+  updateMemorySummary();
+
   const preset = self.CRM_CONFIG || {};
   const baked = Boolean(preset.supabaseUrl && preset.supabaseKey);
   const supabaseUrl = baked ? preset.supabaseUrl.trim().replace(/\/+$/, '') : saved.supabaseUrl;
   const supabaseKey = baked ? preset.supabaseKey.trim() : saved.supabaseKey;
   $('reset-setup').hidden = baked;
-  irisLists = { ...irisLists, ...saved.irisLists };
-  occupationMemory = saved.occupationMemory || {};
-  contractMemory = saved.contractMemory || {};
-  outcomeFilled = saved.outcomeFilled || {};
-  workingOnly = Boolean(saved.workingOnly);
-  staffName = saved.staffName || '';
-  $('working-only').checked = workingOnly;
-  $('set-staff').value = staffName;
-  if (!supabaseUrl || !supabaseKey) return show('setup');
+  if (!supabaseUrl || !supabaseKey) return showScreen('setup');
 
   client = supabase.createClient(supabaseUrl, supabaseKey);
   client.auth.onAuthStateChange((_event, session) => {
@@ -143,37 +268,59 @@ async function start() {
     else leaveMain();
   });
   const { data } = await client.auth.getSession();
-  if (!data.session) show('login');
+  if (!data.session) showScreen('login');
 }
 
 function enterMain() {
   if (!$('main').hidden) return;
-  show('main');
+  showScreen('main');
+  setView('list');
   $('search').focus();
+  refreshWorkingBadge();
   runSearch();
-  refreshFormInfo();
-  // Live updates: any change to students in the CRM refreshes the list.
+  refreshFormInfo(true);
+
   channel = client
     .channel('iris-students')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'students' }, scheduleSearch)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'students' }, () => scheduleSearch())
     .subscribe();
-  // A new survey answer puts the person on the working list at once.
   outcomeChannel = client
     .channel('iris-outcomes')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'employment_status' }, () => { if (workingOnly) scheduleSearch(); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'employment_status' }, () => {
+      refreshWorkingBadge();
+      if (listMode === 'working') scheduleSearch();
+      if (selectedId) loadOutcome(selectedId);
+    })
+    .subscribe();
+  enrollmentChannel = client
+    .channel('iris-enrollments')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'enrollments' }, () => {
+      if (listMode === 'courses') scheduleSearch();
+      if (selectedId) loadStudentEnrollments(selectedId);
+    })
     .subscribe();
 }
 
 function leaveMain() {
   if (channel) client.removeChannel(channel);
   if (outcomeChannel) client.removeChannel(outcomeChannel);
+  if (enrollmentChannel) client.removeChannel(enrollmentChannel);
   channel = null;
   outcomeChannel = null;
+  enrollmentChannel = null;
   students = [];
+  workingAll = [];
+  courses = [];
+  coursesLoaded = false;
   selectedId = null;
+  currentStudent = null;
   draft = null;
   outcomes.clear();
-  show('login');
+  firstRegistered.clear();
+  studentEnrollments.clear();
+  dupChecks.clear();
+  registrationsFound.clear();
+  showScreen('login');
 }
 
 $('setup-form').addEventListener('submit', async (e) => {
@@ -194,7 +341,7 @@ $('reset-setup').addEventListener('click', async () => {
 $('login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const form = new FormData(e.target);
-  const button = e.target.querySelector('button');
+  const button = e.target.querySelector('button[type="submit"]');
   button.disabled = true;
   $('login-error').hidden = true;
   const { error } = await client.auth.signInWithPassword({
@@ -210,82 +357,247 @@ $('login-form').addEventListener('submit', async (e) => {
 
 $('logout').addEventListener('click', () => client.auth.signOut());
 
-$('search').addEventListener('input', scheduleSearch);
+// ---------- Settings Panel ----------
+function toggleSettings(forceOpen) {
+  const panel = $('settings');
+  const open = typeof forceOpen === 'boolean' ? forceOpen : panel.hidden;
+  panel.hidden = !open;
+  $('open-settings').setAttribute('aria-expanded', String(open));
+  if (open) {
+    updateMemorySummary();
+    $('set-staff').focus();
+  }
+}
 
-$('working-only').addEventListener('change', (e) => {
-  workingOnly = e.target.checked;
-  chrome.storage.local.set({ workingOnly });
+$('open-settings').addEventListener('click', () => toggleSettings());
+$('close-settings').addEventListener('click', () => toggleSettings(false));
+
+function saveStaffName() {
+  staffName = $('set-staff').value.trim();
+  chrome.storage.local.set({ staffName });
+  $('staff-saved').hidden = false;
+  setTimeout(() => { $('staff-saved').hidden = true; }, 1400);
+}
+$('set-staff').addEventListener('input', () => {
+  clearTimeout(staffTimer);
+  staffTimer = setTimeout(saveStaffName, 400);
+});
+$('set-staff').addEventListener('change', () => {
+  clearTimeout(staffTimer);
+  $('set-staff').value = $('set-staff').value.trim();
+  saveStaffName();
+});
+
+$('theme-picker').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-theme-choice]');
+  if (!btn) return;
+  applyTheme(btn.dataset.themeChoice);
+  chrome.storage.local.set({ theme });
+});
+
+function updateMemorySummary() {
+  const occCount = Object.keys(occupationMemory).length;
+  const tickCount = Object.keys(outcomeFilled).length;
+  $('memory-summary').textContent = `${occCount} occupation ${occCount === 1 ? 'mapping' : 'mappings'} remembered · ${tickCount} ${tickCount === 1 ? 'outcome' : 'outcomes'} ticked as entered.`;
+}
+
+function wireTwoStepReset(button, defaultText, confirmText, onConfirm) {
+  let armed = false;
+  let timer = null;
+  const disarm = () => {
+    armed = false;
+    clearTimeout(timer);
+    button.textContent = defaultText;
+    button.classList.remove('danger-confirm');
+  };
+  button.addEventListener('click', () => {
+    if (!armed) {
+      armed = true;
+      button.textContent = confirmText;
+      button.classList.add('danger-confirm');
+      timer = setTimeout(disarm, 4000);
+      return;
+    }
+    disarm();
+    onConfirm();
+  });
+}
+
+wireTwoStepReset($('clear-occ-memory'), 'Clear occupations', 'Click again to clear', () => {
+  occupationMemory = {};
+  contractMemory = {};
+  chrome.storage.local.set({ occupationMemory, contractMemory });
+  updateMemorySummary();
+  if (draft) {
+    draft.occupationChosen = false;
+    draft.contractChosen = false;
+    suggestInto(draft);
+    renderOutcome();
+  }
+  showToast('Occupation memory cleared');
+});
+
+wireTwoStepReset($('clear-outcome-ticks'), 'Clear outcome ticks', 'Click again to clear', () => {
+  outcomeFilled = {};
+  chrome.storage.local.set({ outcomeFilled });
+  updateMemorySummary();
+  refreshWorkingBadge();
+  if (listMode === 'working') runSearch();
+  if (currentStudent) renderOutcome();
+  showToast('Outcome ticks cleared');
+});
+
+// ---------- Manual IRIS Refresh ----------
+$('refresh-iris').addEventListener('click', async () => {
+  const btn = $('refresh-iris');
+  btn.classList.add('spinning');
+  try {
+    await refreshFormInfo(true);
+    if (selectedId) {
+      dupChecks.delete(selectedId);
+      registrationsFound.delete(selectedId);
+      await checkDuplicates(selectedId);
+    }
+    if (draft) await refreshIrisLists();
+    showToast('IRIS status refreshed');
+  } finally {
+    btn.classList.remove('spinning');
+  }
+});
+
+// ---------- View Switching (Master-Detail) ----------
+function setView(view) {
+  activeView = view;
+  $('view-list').hidden = view !== 'list';
+  $('view-person').hidden = view !== 'person';
+  if (view === 'person') {
+    updateQueueNav();
+    const scroll = document.querySelector('.person-scroll');
+    if (scroll) scroll.scrollTop = 0;
+  } else {
+    renderResults();
+  }
+}
+
+$('back-to-list').addEventListener('click', () => setView('list'));
+
+$('quick-search').addEventListener('click', () => {
+  setView('list');
+  const input = $('search');
+  input.focus();
+  input.select();
+});
+
+function updateQueueNav() {
+  const backText = listMode === 'working'
+    ? 'Working'
+    : listMode === 'courses'
+      ? ((courses.find((c) => c.id === selectedCourseId) || {}).name || 'Courses')
+      : 'All people';
+  $('back-label').textContent = backText;
+
+  const idx = students.findIndex((s) => s.id === selectedId);
+  const total = students.length;
+  const stepper = $('queue-stepper');
+  if (total <= 1 && idx < 0) {
+    stepper.hidden = true;
+    return;
+  }
+  stepper.hidden = false;
+  $('queue-pos').textContent = idx >= 0 ? `${idx + 1} / ${total}` : `– / ${total}`;
+  $('prev-person').disabled = idx <= 0;
+  $('next-person').disabled = idx < 0 ? total === 0 : idx >= total - 1;
+}
+
+function stepQueue(delta) {
+  if (!students.length) return;
+  const idx = students.findIndex((s) => s.id === selectedId);
+  const nextIdx = idx < 0 ? 0 : idx + delta;
+  if (nextIdx < 0 || nextIdx >= students.length) return;
+  select(students[nextIdx].id);
+}
+
+$('prev-person').addEventListener('click', () => stepQueue(-1));
+$('next-person').addEventListener('click', () => stepQueue(1));
+
+// ---------- List Modes, Filters & Search ----------
+function syncModeUI() {
+  for (const btn of $('mode-tabs').querySelectorAll('button')) {
+    btn.setAttribute('aria-selected', String(btn.dataset.mode === listMode));
+  }
+  $('working-bar').hidden = listMode !== 'working';
+  $('courses-bar').hidden = listMode !== 'courses';
+  for (const pill of $('working-filters').querySelectorAll('button')) {
+    pill.classList.toggle('active', pill.dataset.wfilter === workingFilter);
+  }
+  for (const pill of $('course-status-filters').querySelectorAll('button')) {
+    pill.classList.toggle('active', pill.dataset.cstatus === courseStatus);
+  }
+}
+
+$('mode-tabs').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-mode]');
+  if (!btn || btn.dataset.mode === listMode) return;
+  listMode = btn.dataset.mode;
+  chrome.storage.local.set({ listMode, workingOnly: listMode === 'working' });
+  syncModeUI();
+  if (listMode === 'courses' && !coursesLoaded) await loadCoursesList();
   runSearch();
 });
 
-$('open-settings').addEventListener('click', (e) => {
-  const open = $('settings').hidden;
-  $('settings').hidden = !open;
-  e.target.setAttribute('aria-expanded', String(open));
-  if (open) $('set-staff').focus();
+$('working-filters').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-wfilter]');
+  if (!btn || btn.dataset.wfilter === workingFilter) return;
+  workingFilter = btn.dataset.wfilter;
+  chrome.storage.local.set({ workingFilter });
+  syncModeUI();
+  applyWorkingFilterAndRender();
 });
 
-$('set-staff').addEventListener('change', (e) => {
-  staffName = e.target.value.trim();
-  e.target.value = staffName;
-  chrome.storage.local.set({ staffName });
+$('course-select').addEventListener('change', (e) => {
+  selectedCourseId = e.target.value;
+  courseSession = '';
+  chrome.storage.local.set({ selectedCourseId, courseSession });
+  runSearch();
+});
+
+$('course-status-filters').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-cstatus]');
+  if (!btn || btn.dataset.cstatus === courseStatus) return;
+  courseStatus = btn.dataset.cstatus;
+  courseSession = '';
+  chrome.storage.local.set({ courseStatus, courseSession });
+  syncModeUI();
+  runSearch();
+});
+
+$('course-session').addEventListener('change', (e) => {
+  courseSession = e.target.value;
+  chrome.storage.local.set({ courseSession });
+  runSearch();
+});
+
+function syncSearchDecor() {
+  const hasText = Boolean($('search').value);
+  $('search-clear').hidden = !hasText;
+  $('search-kbd').hidden = hasText;
+}
+
+$('search').addEventListener('input', () => {
+  syncSearchDecor();
+  scheduleSearch();
+});
+
+$('search-clear').addEventListener('click', () => {
+  $('search').value = '';
+  syncSearchDecor();
+  $('search').focus();
+  runSearch();
 });
 
 function scheduleSearch() {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(runSearch, 250);
-}
-
-async function runSearch() {
-  const seq = ++searchSeq;
-  const query = $('search').value;
-  const found = await (workingOnly ? findWorking(query) : findStudents(query));
-  if (seq !== searchSeq) return;
-  if (found.error) {
-    $('search-state').textContent = `CRM error: ${found.error.message}`;
-    return;
-  }
-  students = found.students;
-  $('search-state').textContent = found.note;
-  renderResults();
-}
-
-async function findStudents(query) {
-  let request = client.from('students').select(COLUMNS);
-  const filter = buildSearchFilter(query);
-  if (filter) request = request.or(filter);
-  const { data, error } = await request.order('created_at', { ascending: false }).limit(30);
-  if (error) return { error };
-  const found = data || [];
-  const note = found.length
-    ? (query.trim() ? '' : 'Newest students:')
-    : (query.trim() ? 'Nobody found.' : 'No students yet. Your role may not allow viewing them.');
-  return { students: found, note };
-}
-
-// Everyone who answered the outcome survey as working, the newest answers
-// first and the people already filled in IRIS last. The search box narrows it.
-async function findWorking(query) {
-  const { data, error } = await client
-    .from('employment_status')
-    .select(`${OUTCOME_COLUMNS}, students(${COLUMNS})`)
-    .eq('is_working', true)
-    .order('last_responded_at', { ascending: false, nullsFirst: false })
-    .limit(500);
-  if (error) return { error };
-  const found = [];
-  for (const { students: person, ...outcome } of data || []) {
-    const student = Array.isArray(person) ? person[0] : person;
-    if (!student || !matchesSearch(student, query)) continue;
-    outcomes.set(student.id, outcome);
-    found.push(student);
-  }
-  found.sort((a, b) => Number(isFilled(a.id)) - Number(isFilled(b.id)));
-  const done = found.filter((student) => isFilled(student.id)).length;
-  const note = found.length
-    ? `${found.length} working${done ? `, ${done} already filled in IRIS` : ''}:`
-    : (query.trim() ? 'Nobody working matches the search.' : 'Nobody has answered that they are working yet.');
-  return { students: found, note };
+  searchTimer = setTimeout(runSearch, 200);
 }
 
 // Filled into an IRIS form from this browser, and the person has not answered again since.
@@ -297,46 +609,457 @@ function isFilled(id) {
   return Number.isNaN(answered) || at >= answered;
 }
 
+async function refreshWorkingBadge() {
+  if (!client) return;
+  try {
+    const { data, error } = await client
+      .from('employment_status')
+      .select('student_id, last_responded_at')
+      .eq('is_working', true)
+      .limit(500);
+    if (error || !data) return;
+    let pending = 0;
+    for (const row of data) {
+      const at = Date.parse(outcomeFilled[row.student_id] || '');
+      const answered = Date.parse(row.last_responded_at || '');
+      const done = !Number.isNaN(at) && (Number.isNaN(answered) || at >= answered);
+      if (!done) pending++;
+    }
+    const badge = $('working-badge');
+    badge.textContent = String(pending);
+    badge.hidden = pending === 0;
+  } catch (e) {
+    // Non-critical background badge refresh.
+  }
+}
+
+async function loadCoursesList() {
+  if (!client) return;
+  let res = await client.from('courses').select('id, name, archived_at').is('archived_at', null).order('name');
+  if (res.error) {
+    // Fallback if older DB lacks archived_at.
+    res = await client.from('courses').select('id, name').order('name');
+  }
+  coursesLoaded = true;
+  courses = res.data || [];
+  const select = $('course-select');
+  if (!courses.length) {
+    select.replaceChildren(makeOption('', 'No active courses'));
+    selectedCourseId = '';
+    return;
+  }
+  if (!courses.some((c) => c.id === selectedCourseId)) {
+    selectedCourseId = courses[0].id;
+    chrome.storage.local.set({ selectedCourseId });
+  }
+  select.replaceChildren(...courses.map((c) => makeOption(c.id, c.name)));
+  select.value = selectedCourseId;
+}
+
+function makeOption(value, text) {
+  const el = document.createElement('option');
+  el.value = value;
+  el.textContent = text;
+  return el;
+}
+
+async function runSearch() {
+  if (!client) return;
+  const seq = ++searchSeq;
+  const query = $('search').value;
+  $('search-spin').hidden = false;
+  try {
+    if (listMode === 'working') {
+      const found = await fetchWorking();
+      if (seq !== searchSeq) return;
+      if (found.error) return showSearchError(found.error.message);
+      workingAll = found.students;
+      applyWorkingFilterAndRender();
+      return;
+    }
+    if (listMode === 'courses') {
+      if (!coursesLoaded) await loadCoursesList();
+      if (seq !== searchSeq) return;
+      const found = await fetchCourseRoster(query);
+      if (seq !== searchSeq) return;
+      if (found.error) return showSearchError(found.error.message);
+      students = found.students;
+      allHasMore = false;
+      cohortEnrollments = found.byStudent;
+      $('search-state').textContent = found.note;
+      syncFocusAfterSearch(query);
+      renderResults();
+      return;
+    }
+    const found = await fetchAllStudents(query);
+    if (seq !== searchSeq) return;
+    if (found.error) return showSearchError(found.error.message);
+    students = found.students;
+    allHasMore = found.hasMore;
+    $('search-state').textContent = found.note;
+    syncFocusAfterSearch(query);
+    renderResults();
+  } finally {
+    if (seq === searchSeq) $('search-spin').hidden = true;
+  }
+}
+
+function showSearchError(message) {
+  $('search-state').textContent = `CRM error: ${message}`;
+}
+
+function syncFocusAfterSearch(query) {
+  focusIndex = students.findIndex((x) => x.id === selectedId);
+  if (focusIndex < 0 && query.trim() && students.length) focusIndex = 0;
+  if (activeView === 'person') updateQueueNav();
+}
+
+async function fetchAllStudents(query) {
+  let request = client.from('students').select(COLUMNS);
+  const filter = buildSearchFilter(query);
+  if (filter) request = request.or(filter);
+  const { data, error } = await request.order('created_at', { ascending: false }).limit(31);
+  if (error) return { error };
+  const rows = data || [];
+  const hasMore = rows.length > 30;
+  const list = hasMore ? rows.slice(0, 30) : rows;
+  const note = list.length
+    ? (query.trim() ? `${list.length}${hasMore ? '+' : ''} matching` : 'Newest students')
+    : '';
+  return { students: list, hasMore, note };
+}
+
+async function fetchWorking() {
+  const { data, error } = await client
+    .from('employment_status')
+    .select(`${OUTCOME_COLUMNS}, students(${COLUMNS})`)
+    .eq('is_working', true)
+    .order('last_responded_at', { ascending: false, nullsFirst: false })
+    .limit(500);
+  if (error) return { error };
+  const list = [];
+  for (const { students: person, ...outcome } of data || []) {
+    const student = Array.isArray(person) ? person[0] : person;
+    if (!student) continue;
+    outcomes.set(student.id, outcome);
+    list.push(student);
+  }
+  return { students: list };
+}
+
+function applyWorkingFilterAndRender() {
+  const query = $('search').value;
+  const matched = workingAll.filter((s) => matchesSearch(s, query));
+  const pendingList = matched.filter((s) => !isFilled(s.id));
+  const doneList = matched.filter((s) => isFilled(s.id));
+
+  // Overall progress bar uses full workingAll counts
+  const totalAll = workingAll.length;
+  const doneAll = workingAll.filter((s) => isFilled(s.id)).length;
+  const pendingAll = totalAll - doneAll;
+  const pct = totalAll ? Math.round((doneAll / totalAll) * 100) : 0;
+  $('working-progress-text').textContent = totalAll
+    ? `${doneAll} of ${totalAll} entered in IRIS (${pct}%)`
+    : 'No working outcomes in CRM yet';
+  $('working-progress-fill').style.width = `${pct}%`;
+
+  const badge = $('working-badge');
+  badge.textContent = String(pendingAll);
+  badge.hidden = pendingAll === 0;
+
+  $('wf-pending').textContent = String(pendingList.length);
+  $('wf-done').textContent = String(doneList.length);
+  $('wf-all').textContent = String(matched.length);
+
+  if (workingFilter === 'pending') students = pendingList;
+  else if (workingFilter === 'done') students = doneList;
+  else students = [...pendingList, ...doneList];
+
+  allHasMore = false;
+  $('search-state').textContent = query.trim() && students.length ? `${students.length} matching` : '';
+  syncFocusAfterSearch(query);
+  renderResults();
+  if (currentStudent && activeView === 'person') renderOutcomeDoneBar();
+}
+
+async function fetchCourseRoster(query) {
+  if (!selectedCourseId) return { students: [], byStudent: new Map(), note: '' };
+  const { data, error } = await client
+    .from('enrollments')
+    .select(`${ENROLLMENT_COLUMNS}, students(${COLUMNS})`)
+    .eq('course_id', selectedCourseId)
+    .order('created_at', { ascending: false })
+    .limit(500);
+  if (error) return { error };
+
+  const statusFiltered = (data || []).filter((row) => {
+    const s = Array.isArray(row.students) ? row.students[0] : row.students;
+    if (!s) return false;
+    if (courseStatus === 'all') return true;
+    return row.status === courseStatus;
+  });
+
+  // Collect distinct session dates for this course + status
+  const dates = [...new Set(statusFiltered.map((row) => courseDateOf(row)).filter(Boolean))]
+    .sort((a, b) => b.localeCompare(a));
+  const sessionSelect = $('course-session');
+  if (dates.length) {
+    sessionSelect.hidden = false;
+    if (courseSession && !dates.includes(courseSession)) courseSession = '';
+    sessionSelect.replaceChildren(
+      makeOption('', `All dates (${dates.length})`),
+      ...dates.map((d) => makeOption(d, formatDate(d))),
+    );
+    sessionSelect.value = courseSession;
+  } else {
+    sessionSelect.hidden = true;
+    courseSession = '';
+  }
+
+  const byStudent = new Map();
+  const list = [];
+  const ranked = sortEnrollments(statusFiltered);
+  for (const row of ranked) {
+    if (courseSession && courseDateOf(row) !== courseSession) continue;
+    const student = Array.isArray(row.students) ? row.students[0] : row.students;
+    if (!student || !matchesSearch(student, query)) continue;
+    if (byStudent.has(student.id)) continue;
+    byStudent.set(student.id, { ...row, course_name: (courses.find((c) => c.id === selectedCourseId) || {}).name || '' });
+    list.push(student);
+  }
+  const note = list.length ? `${list.length} ${list.length === 1 ? 'participant' : 'participants'}` : '';
+  return { students: list, byStudent, note };
+}
+
 function renderResults() {
   const list = $('results');
+  const empty = $('list-empty');
+  const footer = $('list-footer');
+
   list.replaceChildren(
-    ...students.map((s) => {
+    ...students.map((s, i) => {
       const li = document.createElement('li');
-      const outcome = workingOnly ? outcomes.get(s.id) : null;
+      const outcome = listMode === 'working' ? outcomes.get(s.id) : null;
       const done = Boolean(outcome) && isFilled(s.id);
-      li.className = [s.id === selectedId ? 'active' : '', done ? 'done' : ''].filter(Boolean).join(' ');
-      const name = document.createElement('div');
-      name.textContent = `${s.first_name || ''} ${s.last_name || ''}`.trim() || '(no name)';
+      const cohort = listMode === 'courses' ? cohortEnrollments.get(s.id) : null;
+
+      li.className = [
+        s.id === selectedId ? 'active' : '',
+        done ? 'done' : '',
+        i === focusIndex ? 'focus' : '',
+      ].filter(Boolean).join(' ');
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', String(s.id === selectedId));
+
+      const avatar = document.createElement('span');
+      avatar.className = 'avatar';
+      avatar.textContent = done ? '✓' : initials(s);
+
+      const who = document.createElement('div');
+      who.className = 'who';
+
+      const rowTop = document.createElement('div');
+      rowTop.className = 'row-top';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'name';
+      nameEl.textContent = fullName(s);
+      rowTop.append(nameEl);
+
+      // Right-hand contextual status pill
+      if (listMode === 'working' && outcome) {
+        const pill = document.createElement('span');
+        if (done) {
+          pill.className = 'row-pill ok';
+          pill.textContent = `Entered ${filledOn(s.id)}`;
+        } else if (outcome.employment_type && EMPLOYMENT_LABELS[outcome.employment_type]) {
+          pill.className = 'row-pill accent';
+          pill.textContent = EMPLOYMENT_LABELS[outcome.employment_type];
+        }
+        if (pill.textContent) rowTop.append(pill);
+      } else if (listMode === 'courses' && cohort) {
+        const pill = document.createElement('span');
+        pill.className = `row-pill ${ENROLLMENT_STATUS_TONE[cohort.status] || 'muted'}`;
+        pill.textContent = ENROLLMENT_STATUS_LABEL[cohort.status] || cohort.status;
+        rowTop.append(pill);
+      }
+
       const sub = document.createElement('div');
       sub.className = 'sub';
-      // On the working list the job says more than the contact details.
-      sub.textContent = (outcome
-        ? [
-          done ? `filled in IRIS ${filledOn(s.id)}` : '',
-          outcome.field_of_work ? `“${outcome.field_of_work.trim()}”` : '',
-          outcome.last_responded_at ? `answered ${answeredOn(outcome)}` : '',
-        ]
-        : [s.email, toIrishLocalPhone(s.phone), formatDate(s.dob)]).filter(Boolean).join(' · ');
-      li.append(name, sub);
+      if (listMode === 'working' && outcome) {
+        const since = monthName(monthStart(outcome.started_month)).replace(/^([A-Za-z]{3})[a-z]+/, '$1');
+        sub.textContent = [
+          outcome.field_of_work ? `“${outcome.field_of_work.trim()}”` : 'No workplace noted',
+          since || (outcome.last_responded_at ? answeredOn(outcome) : ''),
+        ].filter(Boolean).join(' · ');
+      } else if (listMode === 'courses' && cohort) {
+        const d = courseDateOf(cohort);
+        sub.textContent = [
+          d ? formatDate(d) : '',
+          cohort.course_variant || '',
+          toIrishLocalPhone(s.phone) || s.email,
+        ].filter(Boolean).join(' · ');
+      } else {
+        const contact = [toIrishLocalPhone(s.phone), s.email].filter(Boolean);
+        if (contact.length < 2 && s.dob) contact.push(formatDate(s.dob));
+        if (contact.length < 2 && s.eircode) contact.push(s.eircode.trim().toUpperCase());
+        sub.textContent = contact.join(' · ');
+      }
+
+      who.append(rowTop, sub);
+      li.append(avatar, who);
       li.addEventListener('click', () => select(s.id));
       return li;
     }),
   );
-  renderSelected();
+
+  // Empty state
+  if (!students.length) {
+    empty.hidden = false;
+    const query = $('search').value.trim();
+    const p = document.createElement('p');
+    const nodes = [p];
+    if (query) {
+      p.textContent = `Nobody matches “${query}”.`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mini-btn';
+      btn.textContent = 'Clear search';
+      btn.addEventListener('click', () => $('search-clear').click());
+      nodes.push(btn);
+    } else if (listMode === 'working' && workingFilter === 'pending' && workingAll.length > 0) {
+      p.textContent = 'All working outcomes have been entered in IRIS!';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mini-btn';
+      btn.textContent = 'Show entered';
+      btn.addEventListener('click', () => {
+        workingFilter = 'done';
+        chrome.storage.local.set({ workingFilter });
+        syncModeUI();
+        applyWorkingFilterAndRender();
+      });
+      nodes.push(btn);
+    } else if (listMode === 'working') {
+      p.textContent = workingFilter === 'done'
+        ? 'No outcomes have been ticked as entered in this browser yet.'
+        : 'Nobody has answered that they are working yet.';
+    } else if (listMode === 'courses') {
+      p.textContent = courseStatus !== 'all'
+        ? `No ${courseStatus} participants in this course${courseSession ? ` on ${formatDate(courseSession)}` : ''}.`
+        : 'No participants found for this course.';
+      if (courseStatus !== 'all' || courseSession) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'mini-btn';
+        btn.textContent = 'Show all participants';
+        btn.addEventListener('click', () => {
+          courseStatus = 'all';
+          courseSession = '';
+          chrome.storage.local.set({ courseStatus, courseSession });
+          syncModeUI();
+          runSearch();
+        });
+        nodes.push(btn);
+      }
+    } else {
+      p.textContent = 'No students yet. Your CRM role may not allow viewing them.';
+    }
+    empty.replaceChildren(...nodes);
+  } else {
+    empty.hidden = true;
+  }
+
+  // Truncation hint for All mode
+  if (listMode === 'all' && allHasMore) {
+    footer.hidden = false;
+    footer.textContent = 'Showing first 30 results — type more to narrow down.';
+  } else {
+    footer.hidden = true;
+  }
 }
 
+// ---------- Selecting a Person ----------
 function select(id) {
+  const s = students.find((x) => x.id === id) || workingAll.find((x) => x.id === id) || (currentStudent && currentStudent.id === id ? currentStudent : null);
+  if (!s) return;
+
   selectedId = id;
+  currentStudent = s;
   draft = null;
+  notesEditing = false;
+  tabLockedByUser = false;
+  selectedEnrollmentId = '';
+  courseDateDraft = { iso: '', typed: '' };
+  $('course-date').value = '';
+  $('course-date').classList.remove('bad');
+  $('course-date-clear').hidden = true;
+
   $('fill-report').replaceChildren();
   $('int-report').replaceChildren();
   $('outcome-report').replaceChildren();
-  // A fresh look in IRIS for every pick: the person may have been added since.
+
+  focusIndex = students.findIndex((x) => x.id === id);
+
+  // Fresh IRIS lookup on every pick
   dupChecks.delete(id);
-  if (formInfo.kind === 'individual') checkDuplicates(id);
-  renderResults();
-  loadFirstRegistration(id);
+  registrationsFound.delete(id);
+  lastDuplicatesSig = '';
+
+  // Choose initial tab smartly
+  activeTab = chooseInitialTab(s);
+  setView('person');
+  renderPersonWorkspace();
+
+  // Kick off async fetches in parallel
+  checkDuplicates(id);
+  loadStudentEnrollments(id);
   loadOutcome(id);
+}
+
+async function loadStudentEnrollments(id) {
+  const { data, error } = await client
+    .from('enrollments')
+    .select(`${ENROLLMENT_COLUMNS}, courses(name)`)
+    .eq('student_id', id)
+    .order('created_at', { ascending: true });
+  if (error) {
+    firstRegistered.set(id, undefined);
+    studentEnrollments.set(id, undefined);
+  } else {
+    const rows = data || [];
+    firstRegistered.set(id, rows[0] ? rows[0].created_at : null);
+    const normalized = sortEnrollments(rows.map((r) => ({
+      ...r,
+      course_name: (Array.isArray(r.courses) ? r.courses[0] : r.courses)?.name || 'Course',
+    })));
+    studentEnrollments.set(id, normalized);
+    if (id === selectedId) autoPickCourseForStudent(normalized);
+  }
+  if (id === selectedId) renderPersonWorkspace();
+}
+
+function autoPickCourseForStudent(list) {
+  if (!list.length) return;
+  // If user came from Courses queue, preselect that exact course enrollment.
+  const cohort = listMode === 'courses' ? cohortEnrollments.get(selectedId) : null;
+  const preferred = (cohort && list.find((e) => e.id === cohort.id))
+    || (listMode === 'courses' && selectedCourseId && list.find((e) => e.course_id === selectedCourseId))
+    || list[0];
+  if (preferred) pickCourseEnrollment(preferred);
+}
+
+function pickCourseEnrollment(enrollment) {
+  if (!enrollment) {
+    selectedEnrollmentId = '';
+    courseDateDraft = { iso: '', typed: '' };
+  } else {
+    selectedEnrollmentId = enrollment.id;
+    const d = courseDateOf(enrollment);
+    courseDateDraft = typedDate(d);
+  }
+  $('course-date').value = courseDateDraft.typed;
+  $('course-date').classList.remove('bad');
+  $('course-date-clear').hidden = !courseDateDraft.typed;
 }
 
 async function loadOutcome(id) {
@@ -348,52 +1071,354 @@ async function loadOutcome(id) {
   outcomes.set(id, error ? undefined : (data[0] || null));
   if (id !== selectedId) return;
   draft = null;
-  renderOutcome();
-  // The real lists, when an IRIS form is already open.
+  maybeRefineInitialTab();
+  renderPersonWorkspace();
   if (draft) refreshIrisLists();
 }
 
-async function loadFirstRegistration(id) {
-  const { data, error } = await client
-    .from('enrollments')
-    .select('created_at')
-    .eq('student_id', id)
-    .order('created_at', { ascending: true })
-    .limit(1);
-  firstRegistered.set(id, error ? undefined : (data[0] ? data[0].created_at : null));
-  if (id === selectedId) renderSelected();
+// ---------- Smart Tab Selection ----------
+function personIrisState(id) {
+  const check = dupChecks.get(id);
+  const strongMatches = check && check.state === 'done' ? check.matches.filter(isStrongMatch) : [];
+  const openNow = Boolean(
+    formInfo.kind === 'individual' && formInfo.recordId && strongMatches.some((m) => m.id.toLowerCase() === formInfo.recordId),
+  );
+  const inIris = strongMatches.length > 0;
+  return { check, strongMatches, inIris, openNow };
 }
 
-function renderSelected() {
-  const s = students.find((x) => x.id === selectedId);
-  $('selected').hidden = !s;
+function chooseInitialTab(s) {
+  const outcome = outcomes.get(s.id);
+  const working = Boolean(outcome && outcome.is_working);
+  const { inIris } = personIrisState(s.id);
+  if (listMode === 'working') return 'outcome';
+  if (formInfo.kind === 'individual' && formInfo.isNew) return 'individual';
+  if (formInfo.kind === 'intervention') return working && !isFilled(s.id) ? 'outcome' : 'interventions';
+  if (listMode === 'courses' && inIris) return 'interventions';
+  if (inIris) {
+    const regs = registrationsFound.get(s.id);
+    if (working && !isFilled(s.id) && regs && regs.length) return 'outcome';
+    return 'interventions';
+  }
+  return 'individual';
+}
+
+function maybeRefineInitialTab() {
+  if (tabLockedByUser || !currentStudent) return;
+  const nextTab = chooseInitialTab(currentStudent);
+  if (nextTab !== activeTab) {
+    activeTab = nextTab;
+    renderTabs();
+  }
+}
+
+function switchTab(tab, byUser = true) {
+  activeTab = tab;
+  if (byUser) tabLockedByUser = true;
+  renderTabs();
+}
+
+$('action-tabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-tab]');
+  if (!btn) return;
+  switchTab(btn.dataset.tab, true);
+});
+
+// ---------- Rendering Person Workspace ----------
+function renderPersonWorkspace() {
+  const s = currentStudent;
   if (!s) return;
-  $('sel-name').textContent = `${s.first_name || ''} ${s.last_name || ''}`.trim();
-  const rows = [
-    ['Mobile', toIrishLocalPhone(s.phone)],
-    ['Email', s.email],
-    ['Date of birth', formatDate(s.dob)],
-    ['Address', s.address],
-    ['Eircode', s.eircode],
-    ['First registered', registeredText(s.id)],
-  ];
-  $('sel-fields').replaceChildren(
-    ...rows.flatMap(([label, value]) => {
-      const dt = document.createElement('dt');
-      dt.textContent = label;
-      const dd = document.createElement('dd');
-      dd.textContent = value || '—';
-      return [dt, dd];
-    }),
-  );
+  updateQueueNav();
+  renderPersonCard(s);
+  renderTabs();
   renderDuplicates();
+  renderInterventions(s);
   renderOutcome();
 }
 
+function registeredText(id) {
+  if (!firstRegistered.has(id)) return '';
+  const at = firstRegistered.get(id);
+  if (at === undefined) return '';
+  const parts = localDateParts(at);
+  return parts ? parts.reverse().map((n) => String(n).padStart(2, '0')).join('/') : '';
+}
+
+async function copyFact(value, label, button) {
+  try {
+    await navigator.clipboard.writeText(value);
+    if (button) {
+      button.classList.add('copied');
+      setTimeout(() => button.classList.remove('copied'), 1100);
+    }
+    showToast(`Copied ${label}`);
+  } catch (e) {
+    showToast('Could not copy');
+  }
+}
+
+function makeFactButton(key, value, { wide = false } = {}) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = wide ? 'fact-btn wide-fact' : 'fact-btn';
+  btn.title = `Click to copy ${key.toLowerCase()}`;
+  const k = document.createElement('span');
+  k.className = 'fact-k';
+  k.textContent = key;
+  const v = document.createElement('span');
+  v.className = 'fact-v';
+  v.textContent = value;
+  btn.append(k, v);
+  btn.addEventListener('click', () => copyFact(value, key.toLowerCase(), btn));
+  return btn;
+}
+
+function renderPersonCard(s) {
+  $('sel-avatar').textContent = initials(s);
+  $('sel-name').textContent = fullName(s);
+
+  // Status badges next to name
+  const badges = [];
+  const { check, inIris, openNow } = personIrisState(s.id);
+  const doneSteps = progress.get(s.id) || new Set();
+  const irisPill = document.createElement('span');
+  if (openNow) {
+    irisPill.className = 'status-pill ok';
+    irisPill.textContent = '✓ Open in IRIS';
+  } else if (inIris) {
+    irisPill.className = 'status-pill ok';
+    irisPill.textContent = '✓ In IRIS';
+  } else if (doneSteps.has('individual')) {
+    irisPill.className = 'status-pill ok';
+    irisPill.textContent = '✓ Filled';
+  } else if (check && check.state === 'checking') {
+    irisPill.className = 'status-pill muted';
+    irisPill.textContent = 'Checking IRIS…';
+  } else if (check && check.state === 'done') {
+    irisPill.className = 'status-pill accent';
+    irisPill.textContent = 'Not in IRIS';
+  }
+  if (irisPill.textContent) badges.push(irisPill);
+
+  const enrolls = studentEnrollments.get(s.id);
+  if (Array.isArray(enrolls) && enrolls.length) {
+    const cPill = document.createElement('span');
+    cPill.className = 'status-pill muted';
+    cPill.textContent = `${enrolls.length} ${enrolls.length === 1 ? 'course' : 'courses'}`;
+    badges.push(cPill);
+  }
+
+  const outcome = outcomes.get(s.id);
+  if (outcome && outcome.is_working) {
+    const oPill = document.createElement('span');
+    oPill.className = isFilled(s.id) ? 'status-pill ok' : 'status-pill warn';
+    const emp = EMPLOYMENT_LABELS[outcome.employment_type];
+    oPill.textContent = isFilled(s.id) ? 'Outcome entered ✓' : `Working${emp ? ` · ${emp}` : ''}`;
+    badges.push(oPill);
+  }
+  $('sel-badges').replaceChildren(...badges);
+
+  // Click-to-copy facts
+  const facts = [];
+  const phone = toIrishLocalPhone(s.phone);
+  if (phone) facts.push(makeFactButton('Phone', phone));
+  if (s.email) facts.push(makeFactButton('Email', s.email));
+  if (s.dob) facts.push(makeFactButton('DOB', formatDate(s.dob)));
+  if (s.eircode) facts.push(makeFactButton('Eircode', s.eircode.trim().toUpperCase()));
+  const reg = registeredText(s.id);
+  if (reg) facts.push(makeFactButton('Reg', reg));
+  if (s.address) {
+    const fullAddr = [s.address.trim(), s.eircode && s.eircode.trim().toUpperCase()].filter(Boolean).join(', ');
+    facts.push(makeFactButton('Address', fullAddr, { wide: true }));
+  }
+  $('sel-facts').replaceChildren(...facts);
+
+  // Missing CRM fields
+  const missing = [
+    !s.phone && 'No phone',
+    !s.email && 'No email',
+    !s.dob && 'No DOB',
+    !s.eircode && !s.address && 'No address',
+    s.address && !s.eircode && 'No Eircode',
+    firstRegistered.get(s.id) === null && 'No course registration',
+  ].filter(Boolean);
+  $('sel-missing').replaceChildren(...missing.map((text) => {
+    const tag = document.createElement('span');
+    tag.className = 'missing-tag';
+    tag.textContent = text;
+    return tag;
+  }));
+}
+
+function renderTabs() {
+  const s = currentStudent;
+  if (!s) return;
+  const done = progress.get(s.id) || new Set();
+  const { inIris } = personIrisState(s.id);
+  const regs = registrationsFound.get(s.id);
+  const outcome = outcomes.get(s.id);
+  const working = Boolean(outcome && outcome.is_working);
+  const indDone = inIris || done.has('individual');
+  const regDone = Boolean(regs && regs.length) || done.has('registration');
+  const outDone = working && isFilled(s.id);
+
+  const statusByTab = {
+    individual: indDone ? 'st-ok' : 'st-next',
+    interventions: (regDone || done.has('course')) ? 'st-ok' : (indDone ? 'st-next' : ''),
+    outcome: !working ? 'na' : (outDone ? 'st-ok' : 'st-warn'),
+  };
+
+  for (const btn of $('action-tabs').querySelectorAll('button[data-tab]')) {
+    const tab = btn.dataset.tab;
+    btn.setAttribute('aria-selected', String(tab === activeTab));
+    btn.className = statusByTab[tab] || '';
+  }
+
+  $('panel-individual').hidden = activeTab !== 'individual';
+  $('panel-interventions').hidden = activeTab !== 'interventions';
+  $('panel-outcome').hidden = activeTab !== 'outcome';
+
+  // Highlight the right primary action button inside Interventions
+  const coursePrimary = listMode === 'courses' || regDone;
+  $('int-registration').classList.toggle('primary', !coursePrimary);
+  $('int-course').classList.toggle('primary', coursePrimary);
+}
+
+// ---------- Interventions Panel (Registration & Courses) ----------
+function renderInterventions(s) {
+  const done = progress.get(s.id) || new Set();
+  const regs = registrationsFound.get(s.id);
+  const hasReg = Boolean(regs && regs.length);
+
+  const regState = $('reg-state');
+  if (hasReg) {
+    regState.textContent = 'Found in IRIS ✓';
+    regState.className = 'pill-state ok';
+  } else if (done.has('registration')) {
+    regState.textContent = 'Filled ✓';
+    regState.className = 'pill-state ok';
+  } else {
+    regState.textContent = '';
+    regState.className = 'pill-state';
+  }
+
+  const regDate = registeredText(s.id);
+  $('reg-meta').textContent = !firstRegistered.has(s.id)
+    ? 'Loading registration date…'
+    : regDate
+      ? `First CRM registration: ${regDate} (Action year ${localDateParts(firstRegistered.get(s.id))?.[0] || ''})`
+      : 'No course registrations in CRM — Date of Intervention will stay blank.';
+
+  const existing = $('reg-existing');
+  if (hasReg) {
+    existing.hidden = false;
+    const nodes = [document.createTextNode(`Already recorded (${regs.map((r) => formatDate(r.date) || 'no date').join(', ')}):`)];
+    regs.forEach((r, idx) => {
+      const pair = document.createElement('span');
+      pair.className = 'link-pair';
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'mini-btn';
+      openBtn.textContent = regs.length > 1 ? `Open #${idx + 1}` : 'Open in IRIS';
+      openBtn.addEventListener('click', () => openRecordInIris(r.entity, r.id, r.url));
+      const ext = makeExtLink(r.url, 'Open in new tab');
+      pair.append(openBtn, ext);
+      nodes.push(pair);
+    });
+    existing.replaceChildren(...nodes);
+  } else {
+    existing.hidden = true;
+    existing.replaceChildren();
+  }
+
+  // Course intervention state & CRM courses list
+  const courseState = $('course-state');
+  courseState.textContent = done.has('course') ? 'Filled ✓' : '';
+  courseState.className = done.has('course') ? 'pill-state ok' : 'pill-state';
+
+  const box = $('student-courses');
+  if (!studentEnrollments.has(s.id)) {
+    const p = document.createElement('p');
+    p.className = 'course-empty';
+    p.textContent = 'Loading CRM courses…';
+    box.replaceChildren(p);
+  } else {
+    const list = studentEnrollments.get(s.id);
+    if (!list || !list.length) {
+      const p = document.createElement('p');
+      p.className = 'course-empty';
+      p.textContent = list === undefined ? 'Could not load courses from CRM.' : 'No course enrollments in CRM yet.';
+      box.replaceChildren(p);
+    } else {
+      box.replaceChildren(...list.map((enr) => {
+        const item = document.createElement('div');
+        item.className = `course-item${enr.id === selectedEnrollmentId ? ' selected' : ''}`;
+
+        const selectBtn = document.createElement('button');
+        selectBtn.type = 'button';
+        selectBtn.className = 'course-select-btn';
+        selectBtn.setAttribute('aria-pressed', String(enr.id === selectedEnrollmentId));
+        const name = document.createElement('div');
+        name.className = 'course-name';
+        name.textContent = enr.course_name;
+
+        const d = courseDateOf(enr);
+        const meta = document.createElement('div');
+        meta.className = 'course-meta';
+        meta.textContent = [
+          ENROLLMENT_STATUS_LABEL[enr.status] || enr.status,
+          d ? formatDate(d) : '',
+          enr.course_variant || '',
+        ].filter(Boolean).join(' · ');
+        selectBtn.append(name, meta);
+        selectBtn.addEventListener('click', () => {
+          if (selectedEnrollmentId === enr.id) pickCourseEnrollment(null);
+          else pickCourseEnrollment(enr);
+          renderInterventions(s);
+        });
+
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'copy-mini';
+        copyBtn.textContent = 'Copy';
+        copyBtn.title = `Copy “${enr.course_name}”`;
+        copyBtn.setAttribute('aria-label', `Copy ${enr.course_name}`);
+        copyBtn.addEventListener('click', () => copyFact(enr.course_name, 'course name'));
+
+        item.append(selectBtn, copyBtn);
+        return item;
+      }));
+    }
+  }
+}
+
+$('course-date').addEventListener('input', (e) => {
+  courseDateDraft = readDateInput(e.target);
+  $('course-date-clear').hidden = !courseDateDraft.typed;
+  if (!courseDateDraft.typed.trim() || courseDateDraft.iso) e.target.classList.remove('bad');
+});
+$('course-date').addEventListener('blur', (e) => {
+  courseDateDraft = readDateInput(e.target);
+  if (courseDateDraft.iso) {
+    courseDateDraft = typedDate(courseDateDraft.iso);
+    e.target.value = courseDateDraft.typed;
+    e.target.classList.remove('bad');
+  } else {
+    e.target.classList.toggle('bad', Boolean(courseDateDraft.typed.trim()));
+  }
+});
+$('course-date-clear').addEventListener('click', () => {
+  courseDateDraft = { iso: '', typed: '' };
+  $('course-date').value = '';
+  $('course-date').classList.remove('bad');
+  $('course-date-clear').hidden = true;
+});
+
+// ---------- Job Outcome Panel ----------
 const occupationList = () => (irisLists.occupation && irisLists.occupation.length ? irisLists.occupation : DEFAULT_OCCUPATION_OPTIONS);
 const contractList = () => irisLists.contract || [];
+const econStatusList = () => irisLists.economic_status || [];
 
-// Works out the suggestions again; a choice made by hand stays while IRIS still has it.
 function suggestInto(d) {
   d.suggestions = suggestOccupations(d.text, occupationList(), occupationMemory);
   d.occupation = d.occupationChosen
@@ -405,17 +1430,19 @@ function suggestInto(d) {
 }
 
 function newDraft(studentId, outcome) {
+  const start = typedDate(monthStart(outcome.started_month));
   const d = {
     studentId,
     text: (outcome.field_of_work || '').trim(),
     employmentType: outcome.employment_type,
-    // The CRM keeps the month only: the 1st, to be corrected when the day is known.
-    start: typedDate(monthStart(outcome.started_month)),
-    // The day the outcome was learned: when the survey was answered. Its year picks the Action.
+    start,
     answeredAt: outcome.last_responded_at,
     intervention: typedDate(isoDate(localDateParts(outcome.last_responded_at) || localDateParts(Date.now()))),
     occupation: '',
     contract: '',
+    economicStatus: '',
+    caseNotes: '',
+    caseNotesEdited: false,
     occupationChosen: false,
     contractChosen: false,
     suggestions: [],
@@ -424,88 +1451,91 @@ function newDraft(studentId, outcome) {
   return d;
 }
 
+function currentNoteText(d) {
+  if (d.caseNotesEdited && d.caseNotes.trim()) return d.caseNotes.trim();
+  return outcomeNote({ text: d.text, startDate: d.start.iso, employmentType: d.employmentType });
+}
+
 function setOptions(select, options, value, placeholder) {
-  const option = (v, text) => {
-    const el = document.createElement('option');
-    el.value = v;
-    el.textContent = text;
-    return el;
-  };
-  // The list is rebuilt only when it changed, so a refresh never closes an open list.
   const wanted = ['', ...options];
   const shown = Array.from(select.options, (el) => el.value);
-  if (shown.length !== wanted.length || shown.some((v, i) => v !== wanted[i]) || select.options[0].textContent !== placeholder) {
-    select.replaceChildren(option('', placeholder), ...options.map((text) => option(text, text)));
+  if (shown.length !== wanted.length || shown.some((v, i) => v !== wanted[i]) || (select.options[0] && select.options[0].textContent !== placeholder)) {
+    select.replaceChildren(makeOption('', placeholder), ...options.map((text) => makeOption(text, text)));
   }
   select.value = value;
 }
 
-// Dates are typed and shown as IRIS shows them, dd/mm/yyyy, whatever the language of Chrome.
-// One being typed is left alone; one that is not a real day stays as typed, marked.
-function setDate(input, date) {
+function setDateBox(input, date, markInvalid = false) {
   if (document.activeElement !== input) input.value = date.typed;
-  input.classList.toggle('bad', Boolean(date.typed.trim()) && !date.iso);
+  if (!date.typed.trim() || date.iso) input.classList.remove('bad');
+  else if (markInvalid) input.classList.add('bad');
 }
-
-const typedDate = (iso) => ({ iso, typed: formatDate(iso) });
-
-function readDate(input) {
-  const iso = parseTypedDate(input.value);
-  return iso ? typedDate(iso) : { iso: '', typed: input.value };
-}
-
-/** The day "Fill job outcome" went through for a person, '12/11/2026'. */
-const filledOn = (id) => formatDate(isoDate(localDateParts(outcomeFilled[id])));
-
-/** The day the survey was answered, '12/10/2026'. */
-const answeredOn = (outcome) => formatDate(isoDate(localDateParts(outcome.last_responded_at)));
 
 function whyText() {
   const hit = draft.suggestions.find((x) => x.option === draft.occupation);
-  if (hit && hit.why.kind === 'remembered') return 'Remembered: you chose it for this answer.';
-  if (hit && hit.why.kind === 'similar') return `You chose it for “${hit.why.text}” before.`;
-  if (hit) return `A guess from “${hit.why.text}”. If it is wrong, change it: your choice is remembered.`;
-  if (draft.occupation) return draft.text ? 'Your choice. It will be remembered for this answer.' : 'Your choice.';
-  if (!draft.text) return 'The CRM has no answer about where they work. Choose the group.';
+  if (hit && hit.why.kind === 'remembered') return 'Remembered from your previous choice for this answer.';
+  if (hit && hit.why.kind === 'similar') return `Matched your earlier choice for “${hit.why.text}”.`;
+  if (hit) return `Suggested from “${hit.why.text}”. Changing it remembers your preference.`;
+  if (draft.occupation) return draft.text ? 'Your choice — will be remembered for this answer.' : 'Your choice.';
+  if (!draft.text) return 'No workplace recorded in CRM. Choose the occupational group.';
   return draft.suggestions.length
-    ? 'Choose the group.'
-    : 'No guess for this answer. Choose the group once: it is remembered for everyone who writes the same.';
+    ? 'Choose the occupational group.'
+    : 'No automatic guess. Pick once and it will be remembered for similar answers.';
 }
 
 function renderOutcome() {
-  const s = students.find((x) => x.id === selectedId);
+  const s = currentStudent;
   if (!s) return;
   const outcome = outcomes.get(s.id);
   const working = Boolean(outcome && outcome.is_working);
   $('outcome-form').hidden = !working;
-  $('outcome-state').hidden = working;
+  $('outcome-empty').hidden = working;
+
   if (!working) {
     draft = null;
     $('outcome-done').hidden = true;
     const answered = outcome && outcome.last_responded_at ? ` (answered ${answeredOn(outcome)})` : '';
-    $('outcome-state').textContent = !outcomes.has(s.id) ? '…'
-      : outcome === undefined ? 'Could not load the outcome from the CRM.'
-        : outcome && outcome.is_working === false ? `Not working${answered}: nothing to enter.`
-          : 'No answer to the outcome survey yet.';
+    const msg = !outcomes.has(s.id)
+      ? 'Loading outcome survey…'
+      : outcome === undefined
+        ? 'Could not load outcome survey from CRM.'
+        : outcome && outcome.is_working === false
+          ? `Not working${answered} — nothing to enter.`
+          : 'No outcome survey answer recorded yet.';
+    const p = document.createElement('p');
+    p.textContent = msg;
+    $('outcome-empty').replaceChildren(p);
+    renderTabs();
     return;
   }
-  if (!draft || draft.studentId !== s.id) draft = newDraft(s.id, outcome);
 
+  if (!draft || draft.studentId !== s.id) {
+    draft = newDraft(s.id, outcome);
+    notesEditing = false;
+  }
+
+  // Hero quote card
   const quote = document.createElement('span');
   quote.className = 'quote';
-  quote.textContent = draft.text ? `“${draft.text}”` : 'Did not say where';
-  const facts = document.createElement('span');
-  facts.className = 'facts';
+  quote.textContent = draft.text ? `“${draft.text}”` : 'Workplace not specified';
+  const meta = document.createElement('div');
+  meta.className = 'hero-meta';
+  if (outcome.employment_type && EMPLOYMENT_LABELS[outcome.employment_type]) {
+    const pill = document.createElement('span');
+    pill.className = 'status-pill accent';
+    pill.textContent = EMPLOYMENT_LABELS[outcome.employment_type];
+    meta.append(pill);
+  }
   const since = monthName(monthStart(outcome.started_month));
-  facts.textContent = [
-    { full_time: 'Full-time', part_time: 'Part-time' }[outcome.employment_type],
+  const detailText = [
     since ? `since ${since}` : '',
     outcome.last_responded_at ? `answered ${answeredOn(outcome)}` : '',
   ].filter(Boolean).join(' · ');
-  $('outcome-said').replaceChildren(quote, facts);
+  if (detailText) meta.append(document.createTextNode(detailText));
+  $('outcome-said').replaceChildren(quote, meta);
 
+  // Occupation select + quick suggestion chips
   setOptions($('out-occupation'), occupationList(), draft.occupation, 'Choose…');
-  // One tap for the runners-up; with a single guess the list above already shows it.
   const chips = draft.suggestions.length > 1 ? draft.suggestions.slice(0, 3) : [];
   $('out-chips').replaceChildren(
     ...chips.map((suggestion) => {
@@ -523,22 +1553,81 @@ function renderOutcome() {
   );
   $('out-why').textContent = whyText();
 
+  // Contract type & dates
   const contracts = contractList();
-  setOptions($('out-contract'), contracts, draft.contract, contracts.length ? 'Choose…' : 'Open the IRIS form');
+  setOptions($('out-contract'), contracts, draft.contract, contracts.length ? 'Choose…' : 'Open IRIS form first');
   $('out-contract').disabled = !contracts.length;
-  setDate($('out-start'), draft.start);
-  setDate($('out-date'), draft.intervention);
-  $('outcome-done').hidden = !isFilled(s.id);
-  $('outcome-done-text').textContent = isFilled(s.id) ? `Filled in IRIS on ${filledOn(s.id)}.` : '';
+  setDateBox($('out-start'), draft.start);
+  setDateBox($('out-date'), draft.intervention);
+
+  // Economic status override (shown for CE / TUS or unknown employment types)
+  const autoMapped = Boolean(ECONOMIC_STATUS[draft.employmentType]);
+  const econWrap = $('out-econ-wrap');
+  econWrap.hidden = autoMapped && !draft.economicStatus;
+  if (!econWrap.hidden) {
+    const list = econStatusList();
+    setOptions($('out-econ'), list, draft.economicStatus, list.length ? 'Choose on IRIS form…' : 'Open an IRIS intervention form to load options');
+    $('out-econ').disabled = !list.length;
+    $('out-econ-hint').textContent = draft.employmentType === 'ce_tus'
+      ? 'CE / TUS has no single default in IRIS — pick the matching status above or directly on the form.'
+      : 'CRM did not specify full-time/part-time — pick the status above or on the form.';
+  }
+
+  // Case notes preview / inline editor
+  const noteStr = currentNoteText(draft);
+  $('out-notes-preview').textContent = noteStr;
+  $('out-notes-preview').hidden = notesEditing;
+  $('out-notes-input').hidden = !notesEditing;
+  if (notesEditing && document.activeElement !== $('out-notes-input')) {
+    $('out-notes-input').value = noteStr;
+  }
+  $('out-notes-toggle').textContent = notesEditing ? 'Done' : 'Edit';
+  $('out-notes-reset').hidden = !draft.caseNotesEdited;
+
+  renderOutcomeDoneBar();
+  renderTabs();
 }
 
-// The tick was a mistake (the form was not saved, or it was another person's).
+function findNextUnenteredWorking() {
+  if (!workingAll.length) return null;
+  const idx = workingAll.findIndex((s) => s.id === selectedId);
+  for (let i = idx + 1; i < workingAll.length; i++) {
+    if (!isFilled(workingAll[i].id)) return workingAll[i];
+  }
+  for (let i = 0; i < Math.max(0, idx); i++) {
+    if (!isFilled(workingAll[i].id)) return workingAll[i];
+  }
+  return null;
+}
+
+function renderOutcomeDoneBar() {
+  const s = currentStudent;
+  if (!s) return;
+  const done = isFilled(s.id);
+  $('outcome-done').hidden = !done;
+  if (!done) return;
+  $('outcome-done-text').textContent = `✓ Entered in IRIS on ${filledOn(s.id)}`;
+  const nextPending = listMode === 'working' ? findNextUnenteredWorking() : null;
+  const nextBtn = $('outcome-next');
+  nextBtn.hidden = !nextPending;
+  if (nextPending) nextBtn.title = `Jump to ${fullName(nextPending)}`;
+}
+
+$('outcome-next').addEventListener('click', () => {
+  const next = findNextUnenteredWorking();
+  if (next) select(next.id);
+});
+
 $('outcome-undo').addEventListener('click', () => {
-  if (!draft) return;
-  const { [draft.studentId]: _gone, ...rest } = outcomeFilled;
+  if (!currentStudent) return;
+  const { [currentStudent.id]: _gone, ...rest } = outcomeFilled;
   outcomeFilled = rest;
   chrome.storage.local.set({ outcomeFilled });
-  renderResults();
+  updateMemorySummary();
+  refreshWorkingBadge();
+  if (listMode === 'working') applyWorkingFilterAndRender();
+  renderPersonWorkspace();
+  showToast('Outcome tick removed');
 });
 
 $('out-occupation').addEventListener('change', (e) => {
@@ -547,30 +1636,157 @@ $('out-occupation').addEventListener('change', (e) => {
   draft.occupationChosen = true;
   renderOutcome();
 });
+
 $('out-contract').addEventListener('change', (e) => {
   if (!draft) return;
   draft.contract = e.target.value;
   draft.contractChosen = true;
 });
-$('out-start').addEventListener('change', (e) => {
+
+$('out-econ').addEventListener('change', (e) => {
   if (!draft) return;
-  draft.start = readDate(e.target);
-  renderOutcome();
+  draft.economicStatus = e.target.value;
 });
-$('out-date').addEventListener('change', (e) => {
+
+// Live input parsing so Ctrl+Enter never sends stale dates!
+$('out-start').addEventListener('input', (e) => {
   if (!draft) return;
-  draft.intervention = readDate(e.target);
+  draft.start = readDateInput(e.target);
+  if (!draft.start.typed.trim() || draft.start.iso) e.target.classList.remove('bad');
+  if (!draft.caseNotesEdited) $('out-notes-preview').textContent = currentNoteText(draft);
+});
+$('out-start').addEventListener('blur', (e) => {
+  if (!draft) return;
+  draft.start = readDateInput(e.target);
+  if (draft.start.iso) draft.start = typedDate(draft.start.iso);
+  setDateBox(e.target, draft.start, true);
+  if (!draft.caseNotesEdited) $('out-notes-preview').textContent = currentNoteText(draft);
+});
+
+$('out-date').addEventListener('input', (e) => {
+  if (!draft) return;
+  draft.intervention = readDateInput(e.target);
+  if (!draft.intervention.typed.trim() || draft.intervention.iso) e.target.classList.remove('bad');
+});
+$('out-date').addEventListener('blur', (e) => {
+  if (!draft) return;
+  draft.intervention = readDateInput(e.target);
+  if (draft.intervention.iso) draft.intervention = typedDate(draft.intervention.iso);
+  setDateBox(e.target, draft.intervention, true);
+});
+
+$('out-date-today').addEventListener('click', () => {
+  if (!draft) return;
+  draft.intervention = typedDate(isoDate(localDateParts(Date.now())));
+  setDateBox($('out-date'), draft.intervention, true);
+});
+
+$('out-notes-toggle').addEventListener('click', () => {
+  if (!draft) return;
+  notesEditing = !notesEditing;
+  if (notesEditing) {
+    $('out-notes-input').value = currentNoteText(draft);
+    renderOutcome();
+    $('out-notes-input').focus();
+  } else {
+    renderOutcome();
+  }
+});
+
+$('out-notes-input').addEventListener('input', (e) => {
+  if (!draft) return;
+  draft.caseNotes = e.target.value;
+  draft.caseNotesEdited = true;
+  $('out-notes-reset').hidden = false;
+});
+
+$('out-notes-reset').addEventListener('click', () => {
+  if (!draft) return;
+  draft.caseNotes = '';
+  draft.caseNotesEdited = false;
+  notesEditing = false;
   renderOutcome();
 });
 
-async function runInIris(func, args) {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+// ---------- IRIS Tab Communication & Navigation ----------
+async function findIrisTab({ anyTab = false } = {}) {
+  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (active && isIrisUrl(active.url)) return { tab: active, isActive: true };
+  if (!anyTab) return { tab: active || null, isActive: Boolean(active) };
+  const iris = (await chrome.tabs.query({ url: 'https://*.dynamics.com/*' }))
+    .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  if (iris.length) return { tab: iris[0], isActive: false };
+  return { tab: active || null, isActive: Boolean(active) };
+}
+
+async function switchToIrisTab() {
+  const iris = (await chrome.tabs.query({ url: 'https://*.dynamics.com/*' }))
+    .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  if (!iris.length) {
+    showToast('No IRIS tab found');
+    return null;
+  }
+  const target = iris[0];
+  await chrome.tabs.update(target.id, { active: true });
+  if (target.windowId) {
+    try { await chrome.windows.update(target.windowId, { focused: true }); } catch (e) { /* ignore */ }
+  }
+  showToast('Switched to IRIS');
+  setTimeout(() => refreshFormInfo(true), 200);
+  return target;
+}
+
+$('iris-switch').addEventListener('click', switchToIrisTab);
+
+async function runInIris(func, args, { anyTab = false } = {}) {
+  const { tab } = await findIrisTab({ anyTab });
   if (!tab) return { ok: false, error: 'no-form' };
   const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', func, args });
   return result;
 }
 
-// Keeps the two lists as IRIS has them; they come back with every read and fill.
+async function openRecordInIris(entity, id, fallbackUrl = '') {
+  try {
+    let { tab, isActive } = await findIrisTab({ anyTab: true });
+    if (tab && isIrisUrl(tab.url)) {
+      if (!isActive) {
+        await chrome.tabs.update(tab.id, { active: true });
+        if (tab.windowId) {
+          try { await chrome.windows.update(tab.windowId, { focused: true }); } catch (e) { /* ignore */ }
+        }
+      }
+      if (entity && id) {
+        const [{ result }] = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'MAIN',
+          func: openIrisRecord,
+          args: [entity, id],
+        });
+        if (result && result.ok) {
+          showToast('Opening record in IRIS…');
+          setTimeout(() => refreshFormInfo(true), 900);
+          setTimeout(() => refreshFormInfo(true), 2200);
+          return true;
+        }
+      }
+      if (fallbackUrl) {
+        await chrome.tabs.update(tab.id, { url: fallbackUrl });
+        showToast('Opening record in IRIS…');
+        return true;
+      }
+    }
+  } catch (e) {
+    // Fall through to opening URL in new tab.
+  }
+  if (fallbackUrl) {
+    window.open(fallbackUrl, '_blank', 'noopener');
+    return true;
+  }
+  showToast('Could not open IRIS record');
+  return false;
+}
+
+// ---------- IRIS Lists Sync (Occupation, Contract, Economic Status) ----------
 function takeLists(results) {
   let changed = false;
   for (const r of results) {
@@ -585,180 +1801,61 @@ function takeLists(results) {
   renderOutcome();
 }
 
-// Reads the lists from the IRIS form in the active tab; quietly does nothing when there is none.
 async function refreshIrisLists() {
   try {
     const result = await runInIris(fillIrisForm, [outcomeOptionFields(), true]);
     if (result && result.ok) takeLists(result.results);
+    const econ = await runInIris(readIrisLookupOptions, [['Current Economic Status']]);
+    if (econ && econ.ok && econ.options && econ.options.length) {
+      takeLists([{ key: 'economic_status', options: econ.options }]);
+    }
   } catch (e) {
     // Not an IRIS tab.
   }
 }
 
-// The form is often opened after the person was picked: look again when the panel is used.
-window.addEventListener('focus', () => { if (draft) refreshIrisLists(); });
-
-// What was sent and landed on the form is what to suggest next time.
-function remember(sent, results) {
-  const filled = (key) => results.some((r) => r.key === key && r.status === 'filled');
-  if (sent.text && sent.occupation && filled('occupation')) {
-    occupationMemory = { ...occupationMemory, [occupationKey(sent.text)]: { option: sent.occupation, text: sent.text } };
-  }
-  if (sent.contract && filled('contract')) {
-    contractMemory = { ...contractMemory, [sent.employmentType || 'unknown']: sent.contract };
-  }
-  chrome.storage.local.set({ occupationMemory, contractMemory });
-  if (draft) suggestInto(draft);
-  renderOutcome();
-}
-
-$('int-outcome').addEventListener('click', async () => {
-  if (!draft) return;
-  const report = $('outcome-report');
-  const buttons = document.querySelectorAll('#selected button');
-  buttons.forEach((b) => { b.disabled = true; });
-  try {
-    const s = students.find((x) => x.id === draft.studentId);
-    if (!s || !(await ensureInterventionForm(s, report))) return;
-    // The form may have been opened since the person was picked: guess again from its own lists.
-    await refreshIrisLists();
-    if (!draft) return;
-    const sent = { ...draft, startDate: draft.start.iso, interventionDate: draft.intervention.iso, staffName };
-    const result = await runInIris(fillIrisForm, [outcomeFields(sent)]);
-    if (result && result.ok) {
-      takeLists(result.results);
-      remember(sent, result.results);
-      // The outcome itself reached the form: tick the person on the working list.
-      if (result.results.some((r) => ['economic_status', 'employment_start', 'occupation'].includes(r.key) && r.status === 'filled')) {
-        outcomeFilled = { ...outcomeFilled, [sent.studentId]: new Date().toISOString() };
-        chrome.storage.local.set({ outcomeFilled });
-        renderResults();
-      }
-    }
-    renderReport(report, result, {
-      intervention_date: 'no date: type it above as dd/mm/yyyy',
-      economic_status: 'the CRM does not say full-time or part-time, choose by hand',
-      employment_start: 'no date: type it above as dd/mm/yyyy',
-      occupation: 'not chosen: choose it above or on the form',
-      contract: 'not chosen: choose it above or on the form',
-    });
-  } catch (e) {
-    renderReport(report, { ok: false, error: String(e && e.message || e) });
-  } finally {
-    buttons.forEach((b) => { b.disabled = false; });
+window.addEventListener('focus', () => {
+  if (!$('main').hidden) {
+    refreshFormInfo(true);
+    if (draft) refreshIrisLists();
   }
 });
 
-function registeredText(id) {
-  if (!firstRegistered.has(id)) return '…';
-  const at = firstRegistered.get(id);
-  if (at === undefined) return 'could not load';
-  const parts = localDateParts(at);
-  return parts ? parts.reverse().map((n) => String(n).padStart(2, '0')).join('/') : 'no course registrations';
+// ---------- Unified Action Lock & Spinner ----------
+function setActionButtonsDisabled(disabled) {
+  for (const b of document.querySelectorAll('[data-action-btn]')) b.disabled = disabled;
 }
 
-// Fills the open IRIS form with `buildFields(student, firstRegisteredAt)`.
-// `after` may add to the result, e.g. the Auto Address step.
-// With `intervention`, an individual's form first gets a new intervention opened from it.
-// `precheck(student, report)` may stop the fill once the right form is open.
-async function fillFromPanel(report, buildFields, after, intervention = false, precheck = null) {
-  const s = students.find((x) => x.id === selectedId);
-  if (!s) return;
-  const buttons = document.querySelectorAll('#selected button');
-  buttons.forEach((b) => { b.disabled = true; });
+function setBusyText(text) {
+  if (busyButton) busyButton.textContent = text;
+}
+
+async function runAction(button, initialText, fn) {
+  if (actionBusy) return;
+  actionBusy = true;
+  busyButton = button;
+  setActionButtonsDisabled(true);
+  button.classList.add('busy');
+  button.textContent = initialText;
   try {
-    if (intervention && !(await ensureInterventionForm(s, report))) return;
-    if (precheck && !(await precheck(s, report))) return;
-    if (!firstRegistered.has(s.id) || firstRegistered.get(s.id) === undefined) await loadFirstRegistration(s.id);
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    const [{ result }] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: 'MAIN',
-      func: fillIrisForm,
-      args: [buildFields(s, firstRegistered.get(s.id))],
-    });
-    if (result && result.ok && after) await after(result, tab, s);
-    renderReport(report, result);
-  } catch (e) {
-    renderReport(report, { ok: false, error: String(e && e.message || e) });
+    await fn();
   } finally {
-    buttons.forEach((b) => { b.disabled = false; });
+    button.classList.remove('busy');
+    button.textContent = button.dataset.label;
+    busyButton = null;
+    actionBusy = false;
+    setActionButtonsDisabled(false);
   }
 }
 
-let fillBusy = false;
-
-$('fill').addEventListener('click', async () => {
-  const id = selectedId;
-  if (!id || fillBusy) return;
-  fillBusy = true;
-  // Nothing else may start while a new form opens: two fills would mix.
-  const buttons = document.querySelectorAll('#selected button');
-  buttons.forEach((b) => { b.disabled = true; });
-  try {
-    await fillNewIndividual(id);
-  } finally {
-    fillBusy = false;
-    buttons.forEach((b) => { b.disabled = false; });
-  }
-});
-
-// On a new individual's form fills it; on any other IRIS page opens one first.
-// Either way it looks for the person in IRIS before filling anything.
-async function fillNewIndividual(id) {
-  if (!(await ensureNewIndividualForm($('fill-report')))) return;
-  if (id !== selectedId) return;
-  const prior = dupChecks.get(id);
-  if (!(prior && prior.confirmed)) {
-    // Look in IRIS right before creating anyone; stop when the person seems to be there already.
-    await checkDuplicates(id);
-    const check = dupChecks.get(id);
-    if (id !== selectedId) return;
-    if (check && check.state === 'done' && check.matches.some(isStrongMatch)) {
-      check.stopped = true;
-      renderDuplicates();
-      return;
-    }
-  }
-  fillIndividual();
+function markDone(id, step) {
+  const steps = progress.get(id) || new Set();
+  steps.add(step);
+  progress.set(id, steps);
+  if (id === selectedId) renderPersonWorkspace();
 }
 
-async function ensureNewIndividualForm(report) {
-  const info = await readFormInfo();
-  if (info.kind === 'individual' && info.isNew) return true;
-  if (!individualEntity) {
-    say(report, 'Open any individual\'s form in IRIS once (anyone will do), so the panel learns where IRIS keeps individuals. After that this button works from any IRIS page.', 'error');
-    return false;
-  }
-  say(report, 'Opening a new Individual form in IRIS…');
-  let opened;
-  try {
-    opened = await runInIris(openIrisNewForm, [individualEntity]);
-  } catch (e) {
-    opened = null;
-  }
-  if (!opened || !opened.ok) {
-    say(report, 'Open IRIS in this tab first, then press the button again.', 'error');
-    return false;
-  }
-  for (let waited = 0; waited < 20000; waited += 500) {
-    await pause(500);
-    const now = await readFormInfo();
-    if (now.kind === 'individual' && now.isNew) {
-      // Let IRIS finish loading the form and its Auto Address box.
-      await pause(1500);
-      report.replaceChildren();
-      formInfo = now;
-      renderFormInfo();
-      return true;
-    }
-  }
-  say(report, 'The new Individual form did not open. Press New in IRIS, then press the button again.', 'error');
-  return false;
-}
-
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
+// ---------- Form Info Polling ----------
 async function readFormInfo() {
   try {
     const result = await runInIris(irisFormInfo, []);
@@ -768,64 +1865,17 @@ async function readFormInfo() {
   }
 }
 
-function say(report, text, cls = '') {
-  const li = document.createElement('li');
-  li.textContent = text;
-  li.className = cls;
-  report.replaceChildren(li);
-}
-
-// On an individual's form, opens a new Individual Intervention for them and waits
-// for it. On any other page does nothing, and the fill goes ahead as before.
-// Returns false, with the reason in `report`, when the fill should not go on.
-async function ensureInterventionForm(s, report) {
-  const info = await readFormInfo();
-  if (info.kind !== 'individual') return true;
-  say(report, 'Opening a new Individual Intervention for this person…');
-  const opened = await runInIris(openIrisIntervention, [
-    interventionEntity || null,
-    { first: (s.first_name || '').trim(), last: (s.last_name || '').trim() },
-  ]);
-  if (!opened || !opened.ok) {
-    const why = {
-      unsaved: 'Save the individual in IRIS first, then press the button again.',
-      'other-person': `The IRIS form is for ${opened && opened.name ? opened.name : 'someone else'}, not the person picked here. Pick the same person, or open their form.`,
-      'unknown-entity': 'Could not work out where IRIS keeps interventions. Open any New Individual Intervention form once, then this button works from the individual\'s form.',
-    }[opened && opened.error] || `Could not open a new intervention (${(opened && opened.error) || 'unknown error'}).`;
-    say(report, why, 'error');
-    return false;
-  }
-  if (opened.entity !== interventionEntity) {
-    interventionEntity = opened.entity;
-    chrome.storage.local.set({ interventionEntity });
-  }
-  for (let waited = 0; waited < 20000; waited += 500) {
-    await pause(500);
-    const now = await readFormInfo();
-    if (now.kind === 'intervention') {
-      // Let IRIS finish loading the form and copying the individual into it.
-      await pause(1500);
-      return true;
-    }
-  }
-  say(report, 'The new intervention form did not open. Open it by hand, then press the button again.', 'error');
-  return false;
-}
-
-function fillIndividual() {
-  fillFromPanel($('fill-report'), (s, at) => toIrisFields(s, at, staffName), async (result, tab, s) => {
-    result.address = await typeAddress(tab.id, autoAddressQuery(s));
-  });
-}
-
-// Which IRIS form is open. The buttons for another kind of form turn into outlines.
-async function refreshFormInfo() {
+async function refreshFormInfo(settle = false) {
   let info = { kind: 'none' };
   try {
     const result = await runInIris(irisFormInfo, []);
     if (result && result.kind) info = result;
   } catch (e) {
-    // Not an IRIS tab, or a page the extension may not touch.
+    // Not an IRIS tab.
+  }
+  if (info.kind === 'none') {
+    const others = await chrome.tabs.query({ url: 'https://*.dynamics.com/*' });
+    if (others.length) info = { kind: 'elsewhere' };
   }
   if (info.kind === 'intervention' && info.entity && info.entity !== interventionEntity) {
     interventionEntity = info.entity;
@@ -835,177 +1885,671 @@ async function refreshFormInfo() {
     individualEntity = info.entity;
     chrome.storage.local.set({ individualEntity });
   }
-  const changed = info.kind !== formInfo.kind || info.isNew !== formInfo.isNew;
+  const changed = info.kind !== formInfo.kind
+    || info.isNew !== formInfo.isNew
+    || (info.recordId || '') !== (formInfo.recordId || '')
+    || (info.recordName || '') !== (formInfo.recordName || '');
+  if (changed && !settle) {
+    const same = pendingInfo
+      && pendingInfo.kind === info.kind
+      && pendingInfo.isNew === info.isNew
+      && (pendingInfo.recordId || '') === (info.recordId || '');
+    pendingInfo = info;
+    if (!same) return;
+  }
+  pendingInfo = null;
   formInfo = info;
-  if (changed) renderFormInfo();
-  if (info.kind === 'individual' && selectedId && !dupChecks.has(selectedId)) checkDuplicates(selectedId);
+  if (changed) {
+    renderFormInfo();
+    if (info.kind === 'intervention' && draft) refreshIrisLists();
+  }
+  if (info.kind !== 'none' && selectedId && !dupChecks.has(selectedId)) checkDuplicates(selectedId);
 }
 
 function renderFormInfo() {
-  const el = $('iris-form');
+  const bar = $('iris-bar');
+  const text = $('iris-text');
+  const switchBtn = $('iris-switch');
   const known = formInfo.kind === 'individual' || formInfo.kind === 'intervention';
-  el.hidden = false;
-  el.classList.toggle('on', known);
+
+  bar.dataset.state = known
+    ? 'active'
+    : (formInfo.kind === 'page' || formInfo.kind === 'other')
+      ? 'page'
+      : formInfo.kind === 'elsewhere'
+        ? 'elsewhere'
+        : 'none';
+
+  switchBtn.hidden = formInfo.kind !== 'elsewhere';
+
   if (known) {
-    const name = document.createElement('strong');
-    name.textContent = `${formInfo.isNew ? 'New ' : ''}${formInfo.kind === 'individual' ? 'Individual' : 'Individual Intervention'}`;
-    el.replaceChildren('IRIS: ', name, ' form is open');
+    const strong = document.createElement('strong');
+    if (formInfo.kind === 'individual') {
+      strong.textContent = formInfo.isNew
+        ? 'New Individual'
+        : (formInfo.recordName || 'Individual');
+    } else {
+      strong.textContent = `${formInfo.isNew ? 'New ' : ''}Intervention`;
+    }
+    text.replaceChildren('IRIS: ', strong);
   } else {
-    el.textContent = formInfo.kind === 'other' ? 'IRIS: another form is open' : 'No IRIS form in this tab';
+    text.textContent = {
+      other: 'IRIS: another form',
+      page: 'IRIS is open (no form)',
+      elsewhere: 'IRIS is open in another tab',
+    }[formInfo.kind] || 'IRIS is not open';
   }
-  for (const button of document.querySelectorAll('button[data-form]')) {
-    // The intervention buttons work from an individual's form too: they open a new intervention first.
-    // Fill IRIS form works from any IRIS page: it opens a new individual first.
-    const fits = button.dataset.form === formInfo.kind || button.dataset.form === 'individual'
-      || (button.dataset.form === 'intervention' && formInfo.kind === 'individual');
-    button.classList.toggle('other-form', known && !fits);
+
+  if (currentStudent && activeView === 'person') {
+    renderPersonCard(currentStudent);
+    renderDuplicates();
+    renderTabs();
   }
-  renderDuplicates();
 }
 
 setInterval(() => {
   if (document.visibilityState === 'visible' && !$('main').hidden) refreshFormInfo();
-}, 2000);
-chrome.tabs.onActivated.addListener(() => { if (!$('main').hidden) refreshFormInfo(); });
-chrome.tabs.onUpdated.addListener((_tabId, change) => { if (change.status === 'complete' && !$('main').hidden) refreshFormInfo(); });
+}, 2200);
+chrome.tabs.onActivated.addListener(() => { if (!$('main').hidden) refreshFormInfo(true); });
+chrome.tabs.onUpdated.addListener((_tabId, change) => { if (change.status === 'complete' && !$('main').hidden) refreshFormInfo(true); });
 
-// Looks in IRIS for the selected person. Needs an individual's form open in the tab;
-// without one the check is simply not shown.
+// ---------- Duplicates & Registrations Lookups ----------
 async function checkDuplicates(id) {
-  const s = students.find((x) => x.id === id);
+  const s = (currentStudent && currentStudent.id === id) ? currentStudent : students.find((x) => x.id === id);
   if (!s) return;
   const confirmed = Boolean(dupChecks.get(id) && dupChecks.get(id).confirmed);
   dupChecks.set(id, { state: 'checking', confirmed });
-  if (id === selectedId) renderDuplicates();
+  if (id === selectedId) {
+    renderPersonCard(s);
+    renderDuplicates();
+  }
   let result;
   try {
-    result = await runInIris(findIrisDuplicates, [duplicateQuery(s)]);
+    result = await runInIris(findIrisDuplicates, [duplicateQuery(s), individualSchema], { anyTab: true });
   } catch (e) {
     result = { ok: false, error: String(e && e.message || e) };
   }
-  if (result && result.ok) dupChecks.set(id, { state: 'done', matches: result.matches, confirmed });
-  else if (!result || result.error === 'no-form') dupChecks.delete(id);
-  // The form has no name fields to search by: nothing to show, and no point asking again.
-  else if (result.error === 'not-individual') dupChecks.set(id, { state: 'skip', confirmed });
-  else dupChecks.set(id, { state: 'error', error: result.error, confirmed });
-  if (id === selectedId) renderDuplicates();
+  if (result && result.ok) {
+    dupChecks.set(id, { state: 'done', matches: result.matches, confirmed });
+    if (result.schema && JSON.stringify(result.schema) !== JSON.stringify(individualSchema)) {
+      individualSchema = result.schema;
+      chrome.storage.local.set({ individualSchema });
+    }
+    const ids = [...new Set(result.matches.filter(isStrongMatch).map((m) => m.id))];
+    if (ids.length === 1) lookUpRegistrations(id, ids[0]);
+  } else if (!result || result.error === 'no-form') {
+    dupChecks.delete(id);
+  } else if (result.error === 'not-individual') {
+    dupChecks.set(id, { state: 'skip', confirmed });
+  } else {
+    dupChecks.set(id, { state: 'error', error: result.error, confirmed });
+  }
+  if (id === selectedId) {
+    maybeRefineInitialTab();
+    renderPersonCard(s);
+    renderDuplicates();
+    renderTabs();
+  }
 }
 
-const WHY_TEXT = { email: 'email', phone: 'phone', name: 'name', 'date of birth': 'date of birth' };
+async function lookUpRegistrations(studentId, individualRecordId) {
+  if (!registrationSchema || !individualEntity) return;
+  let found;
+  try {
+    found = await runInIris(findIrisRegistrations, [individualEntity, registrationSchema, individualRecordId], { anyTab: true });
+  } catch (e) {
+    return;
+  }
+  if (!found || !found.ok) return;
+  registrationsFound.set(studentId, found.matches);
+  if (studentId === selectedId && currentStudent) {
+    maybeRefineInitialTab();
+    renderInterventions(currentStudent);
+    renderTabs();
+  }
+}
+
+const WHY_TEXT = { email: 'email', phone: 'phone', name: 'name', 'date of birth': 'DOB' };
+
+function makeExtLink(url, title = 'Open in new tab') {
+  const a = document.createElement('a');
+  a.className = 'ext-link';
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.title = title;
+  a.setAttribute('aria-label', title);
+  a.textContent = '↗';
+  return a;
+}
 
 function renderDuplicates() {
   const box = $('dup');
+  const s = currentStudent;
   const found = selectedId ? dupChecks.get(selectedId) : null;
-  // Only on an individual's form (or while the form is not known yet), where it matters.
-  const elsewhere = formInfo.kind === 'intervention' || formInfo.kind === 'other';
-  const check = found && found.state !== 'skip' && !elsewhere ? found : null;
+  const check = found && found.state !== 'skip' ? found : null;
+  const sig = JSON.stringify([selectedId, check, formInfo.kind, formInfo.recordId]);
+  if (sig === lastDuplicatesSig) return;
+  lastDuplicatesSig = sig;
+
   box.hidden = !check;
   if (!check) {
     box.replaceChildren();
     return;
   }
+
   if (check.state === 'checking') {
-    box.className = 'dup info';
-    box.textContent = 'Looking for this person in IRIS…';
+    box.className = 'dup-card info';
+    box.textContent = 'Checking IRIS for existing records…';
     return;
   }
   if (check.state === 'error') {
-    box.className = 'dup info';
-    box.textContent = `Could not look in IRIS for duplicates (${check.error}).`;
+    box.className = 'dup-card info';
+    box.textContent = `Could not check IRIS for duplicates (${check.error}).`;
     return;
   }
   if (!check.matches.length) {
-    box.className = 'dup ok';
-    box.textContent = '✓ Not in IRIS yet: no one with this email, phone or name.';
+    box.className = 'dup-card ok';
+    box.textContent = '✓ Not in IRIS yet — no matching email, phone or name found.';
     return;
   }
+
+  // Distinguish: is the currently open IRIS record THIS exact person?
+  const currentRecordId = (formInfo.kind === 'individual' && formInfo.recordId) ? formInfo.recordId.toLowerCase() : '';
+  const openMatch = currentRecordId
+    ? check.matches.find((m) => isStrongMatch(m) && m.id.toLowerCase() === currentRecordId)
+    : null;
+
+  if (openMatch && check.matches.filter(isStrongMatch).length === 1) {
+    box.className = 'dup-card ok';
+    const head = document.createElement('div');
+    head.className = 'dup-head';
+    const label = document.createElement('span');
+    label.textContent = '✓ This person’s record is open in IRIS right now.';
+    const goBtn = document.createElement('button');
+    goBtn.type = 'button';
+    goBtn.className = 'mini-btn';
+    const outcome = s && outcomes.get(s.id);
+    const goOutcome = Boolean(outcome && outcome.is_working && !isFilled(s.id));
+    goBtn.textContent = goOutcome ? 'Outcome →' : 'Interventions →';
+    goBtn.addEventListener('click', () => switchTab(goOutcome ? 'outcome' : 'interventions', true));
+    head.append(label, goBtn);
+    box.replaceChildren(head);
+    return;
+  }
+
   const strong = check.matches.some(isStrongMatch);
-  box.className = strong ? 'dup warn' : 'dup info';
-  const head = document.createElement(strong ? 'strong' : 'span');
+  box.className = strong ? 'dup-card warn' : 'dup-card info';
+  const head = document.createElement('div');
+  head.className = 'dup-head';
   head.textContent = strong
-    ? (check.matches.length > 1 ? 'Already in IRIS? These records look like this person:' : 'Already in IRIS? This record looks like this person:')
-    : 'IRIS has someone with the same name, with other details:';
-  const list = document.createElement('ul');
+    ? (check.matches.length > 1 ? 'Already in IRIS — matching records found:' : 'Already in IRIS — matching record found:')
+    : 'Same name found in IRIS (different contact details):';
+
+  const ul = document.createElement('ul');
+  ul.className = 'dup-matches';
   for (const m of check.matches) {
     const li = document.createElement('li');
-    const link = document.createElement('a');
-    link.href = m.url;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.textContent = m.name || '(no name)';
+    li.className = 'dup-match';
+
+    const info = document.createElement('div');
+    info.className = 'dup-match-info';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'dup-match-name';
+    const isHere = Boolean(currentRecordId && m.id.toLowerCase() === currentRecordId);
+    nameEl.textContent = `${m.name || '(no name)'}${isHere ? ' (open now)' : ''}`;
+    const sub = document.createElement('div');
+    sub.className = 'dup-match-sub';
     const details = [m.email, m.phone, formatDate(m.dob)].filter(Boolean).join(' · ');
-    li.append(link, `${details ? ` · ${details}` : ''} (same ${m.why.map((w) => WHY_TEXT[w] || w).join(', ')})`);
-    list.append(li);
+    const why = m.why.map((w) => WHY_TEXT[w] || w).join(', ');
+    sub.textContent = `${details ? `${details} · ` : ''}same ${why}`;
+    info.append(nameEl, sub);
+
+    const actions = document.createElement('div');
+    actions.className = 'dup-match-actions';
+    if (!isHere) {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'mini-btn primary';
+      openBtn.textContent = 'Open in IRIS';
+      openBtn.addEventListener('click', () => openRecordInIris(m.entity || individualEntity, m.id, m.url));
+      actions.append(openBtn);
+    }
+    actions.append(makeExtLink(m.url, 'Open in new browser tab'));
+
+    li.append(info, actions);
+    ul.append(li);
   }
-  box.replaceChildren(head, list);
-  if (!strong) return;
-  const note = document.createElement('p');
-  note.className = 'hint';
-  if (check.confirmed) {
-    note.textContent = 'You chose to fill the form anyway.';
-  } else {
-    note.append(check.stopped ? 'Nothing was filled. Open the record above, or ' : 'Open the record above instead of making a new one, or ');
-    const anyway = document.createElement('button');
-    anyway.type = 'button';
-    anyway.className = 'link';
-    anyway.textContent = 'fill anyway';
-    anyway.addEventListener('click', () => {
-      check.confirmed = true;
-      renderDuplicates();
-      fillIndividual();
-    });
-    note.append(anyway, '.');
+
+  const nodes = [head, ul];
+  if (strong) {
+    const foot = document.createElement('p');
+    foot.className = 'dup-foot';
+    if (check.confirmed) {
+      foot.textContent = 'Unlocked — press Fill IRIS form to create a new record anyway.';
+    } else {
+      foot.append(check.stopped ? 'Nothing was filled. Open the record above, or ' : 'Open the existing record instead of creating a duplicate. If this is someone else, ');
+      const anyway = document.createElement('button');
+      anyway.type = 'button';
+      anyway.className = 'link-xs';
+      anyway.textContent = 'fill anyway';
+      anyway.addEventListener('click', () => {
+        check.confirmed = true;
+        lastDuplicatesSig = '';
+        renderDuplicates();
+        $('fill').click();
+      });
+      foot.append(anyway, '.');
+    }
+    nodes.push(foot);
   }
-  box.append(note);
+  box.replaceChildren(...nodes);
 }
 
-$('int-registration').addEventListener('click', () =>
-  fillFromPanel($('int-report'), (_s, at) => interventionFields('registration', at, new Date(), staffName), null, true, checkRegistration));
+// ---------- Filling Forms in IRIS ----------
+function say(report, text, cls = '', actions = []) {
+  const li = document.createElement('li');
+  li.className = cls;
+  const span = document.createElement('span');
+  span.textContent = text;
+  li.append(span);
+  if (actions.length) {
+    const row = document.createElement('div');
+    row.className = 'error-actions';
+    row.append(...actions);
+    li.append(row);
+  }
+  report.replaceChildren(li);
+}
 
-// People for whom "fill anyway" was pressed after a registration was found in IRIS.
-const registrationConfirmed = new Set();
+function makeActionBtn(text, onClick, primary = false) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = primary ? 'mini-btn primary' : 'mini-btn';
+  btn.textContent = text;
+  btn.addEventListener('click', onClick);
+  return btn;
+}
 
-// Stops a second registration: looks for the individual's earlier one-to-one
-// meetings noted "Reg". When IRIS can't be asked, the fill goes ahead as before.
+$('fill').addEventListener('click', () => {
+  const id = selectedId;
+  if (!id) return;
+  runAction($('fill'), 'Checking IRIS…', () => fillNewIndividual(id));
+});
+
+async function fillNewIndividual(id) {
+  const known = dupChecks.get(id);
+  if (known && known.state === 'done' && !known.confirmed && known.matches.some(isStrongMatch)) {
+    known.stopped = true;
+    lastDuplicatesSig = '';
+    renderDuplicates();
+    return;
+  }
+  if (!(await ensureNewIndividualForm($('fill-report')))) return;
+  if (id !== selectedId) return;
+
+  const prior = dupChecks.get(id);
+  if (!(prior && prior.confirmed)) {
+    setBusyText('Checking duplicates…');
+    await checkDuplicates(id);
+    const check = dupChecks.get(id);
+    if (id !== selectedId) return;
+    if (check && check.state === 'done' && check.matches.some(isStrongMatch)) {
+      check.stopped = true;
+      lastDuplicatesSig = '';
+      renderDuplicates();
+      return;
+    }
+  }
+  setBusyText('Filling fields…');
+  await fillIndividual();
+}
+
+async function ensureNewIndividualForm(report) {
+  const info = await readFormInfo();
+  if (info.kind === 'individual' && info.isNew) return true;
+  if (info.kind === 'none') {
+    const others = await chrome.tabs.query({ url: 'https://*.dynamics.com/*' });
+    if (others.length) {
+      say(report, 'IRIS is open in another tab. Switch to it, then press Fill IRIS form again.', 'error', [
+        makeActionBtn('Switch to IRIS', switchToIrisTab, true),
+      ]);
+      return false;
+    }
+    say(report, 'Open IRIS in this tab first, then press Fill IRIS form again.', 'error');
+    return false;
+  }
+  if (!individualEntity) {
+    say(report, 'Open any individual’s form in IRIS once so the panel learns where IRIS keeps individuals. After that this button works from any IRIS page.', 'error');
+    return false;
+  }
+  say(report, 'Opening a new Individual form in IRIS…', 'progress');
+  setBusyText('Opening form…');
+  let opened;
+  try {
+    opened = await runInIris(openIrisNewForm, [individualEntity]);
+  } catch (e) {
+    opened = null;
+  }
+  if (!opened || !opened.ok) {
+    say(report, 'Open IRIS in this tab first, then press Fill IRIS form again.', 'error');
+    return false;
+  }
+  for (let waited = 0; waited < 20000; waited += 500) {
+    await pause(500);
+    const now = await readFormInfo();
+    if (now.kind === 'individual' && now.isNew) {
+      await pause(1500);
+      report.replaceChildren();
+      formInfo = now;
+      renderFormInfo();
+      return true;
+    }
+  }
+  say(report, 'The new Individual form did not open in time. Click New in IRIS, then press Fill IRIS form again.', 'error');
+  return false;
+}
+
+async function ensureInterventionForm(s, report) {
+  const info = await readFormInfo();
+  if (info.kind === 'intervention') return true;
+
+  if (info.kind === 'none') {
+    const others = await chrome.tabs.query({ url: 'https://*.dynamics.com/*' });
+    if (others.length) {
+      say(report, 'IRIS is open in another tab. Switch to it first, then try again.', 'error', [
+        makeActionBtn('Switch to IRIS', switchToIrisTab, true),
+      ]);
+      return false;
+    }
+    say(report, 'Open IRIS in this tab first, then press the button again.', 'error');
+    return false;
+  }
+
+  let opened = null;
+  if (info.kind === 'individual') {
+    say(report, 'Opening a new Individual Intervention for this person…', 'progress');
+    setBusyText('Opening form…');
+    opened = await runInIris(openIrisIntervention, [
+      interventionEntity || null,
+      { first: (s.first_name || '').trim(), last: (s.last_name || '').trim() },
+    ]);
+    if (!opened || !opened.ok) {
+      if (opened && opened.error === 'other-person') {
+        const { strongMatches } = personIrisState(s.id);
+        const actions = strongMatches.length === 1
+          ? [makeActionBtn(`Open ${fullName(s)} in IRIS`, () => openRecordInIris(strongMatches[0].entity || individualEntity, strongMatches[0].id, strongMatches[0].url), true)]
+          : [];
+        say(
+          report,
+          `IRIS currently shows ${opened.name || 'someone else'}, not ${fullName(s)}. Open ${fullName(s)} first so nothing is linked to the wrong person.`,
+          'error',
+          actions,
+        );
+        return false;
+      }
+      const why = {
+        unsaved: 'Save the individual in IRIS first, then press the button again.',
+        'unknown-entity': 'Could not detect the interventions table. Open any New Individual Intervention form once, then this works automatically.',
+      }[opened && opened.error] || `Could not open a new intervention (${(opened && opened.error) || 'unknown error'}).`;
+      say(report, why, 'error');
+      return false;
+    }
+  } else {
+    // On an IRIS list/dashboard/other page: launch directly if we have a single strong match!
+    if (!dupChecks.has(s.id)) {
+      setBusyText('Finding in IRIS…');
+      await checkDuplicates(s.id);
+    }
+    const { strongMatches } = personIrisState(s.id);
+    if (!strongMatches.length) {
+      say(report, `${fullName(s)} is not in IRIS yet. Create and save their Individual record first.`, 'error', [
+        makeActionBtn('Go to Individual tab', () => switchTab('individual', true), true),
+      ]);
+      return false;
+    }
+    if (strongMatches.length > 1) {
+      say(report, `Multiple IRIS records match ${fullName(s)}. Open the right record from the Individual tab first.`, 'error', [
+        makeActionBtn('Go to Individual tab', () => switchTab('individual', true), true),
+      ]);
+      return false;
+    }
+    const match = strongMatches[0];
+    say(report, `Opening a new Individual Intervention for ${match.name || fullName(s)}…`, 'progress');
+    setBusyText('Opening form…');
+    opened = await runInIris(openIrisInterventionForRecord, [
+      interventionEntity || null,
+      match.entity || individualEntity,
+      match.id,
+      match.name || fullName(s),
+    ]);
+    if (!opened || !opened.ok) {
+      const why = {
+        'unknown-entity': 'Could not detect the interventions table. Open any New Individual Intervention form once, then this works from any IRIS page.',
+      }[opened && opened.error] || `Could not open a new intervention (${(opened && opened.error) || 'unknown error'}).`;
+      say(report, why, 'error');
+      return false;
+    }
+  }
+
+  if (opened.entity && opened.entity !== interventionEntity) {
+    interventionEntity = opened.entity;
+    chrome.storage.local.set({ interventionEntity });
+  }
+  for (let waited = 0; waited < 20000; waited += 500) {
+    await pause(500);
+    const now = await readFormInfo();
+    if (now.kind === 'intervention') {
+      await pause(1500);
+      report.replaceChildren();
+      formInfo = now;
+      renderFormInfo();
+      return true;
+    }
+  }
+  say(report, 'The new intervention form did not open in time. Open it manually, then press the button again.', 'error');
+  return false;
+}
+
+async function fillFromPanel(report, buildFields, after, intervention = false, precheck = null, step = '') {
+  const s = currentStudent;
+  if (!s) return;
+  try {
+    if (intervention && !(await ensureInterventionForm(s, report))) return;
+    if (precheck && !(await precheck(s, report))) return;
+    if (!firstRegistered.has(s.id) || firstRegistered.get(s.id) === undefined) {
+      await loadStudentEnrollments(s.id);
+    }
+    setBusyText('Filling fields…');
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: 'MAIN',
+      func: fillIrisForm,
+      args: [buildFields(s, firstRegistered.get(s.id))],
+    });
+    if (result && result.ok && after) await after(result, tab, s);
+    if (step && result && result.ok && result.results.some((r) => r.status === 'filled')) markDone(s.id, step);
+    renderReport(report, result, {}, step);
+  } catch (e) {
+    renderReport(report, { ok: false, error: String(e && e.message || e) });
+  }
+}
+
+async function fillIndividual() {
+  await fillFromPanel($('fill-report'), (s, at) => toIrisFields(s, at, staffName), async (result, tab, s) => {
+    const query = autoAddressQuery(s);
+    if (query) setBusyText('Auto Address…');
+    result.address = await typeAddress(tab.id, query);
+  }, false, null, 'individual');
+}
+
+$('int-registration').addEventListener('click', () => {
+  if (!currentStudent) return;
+  runAction($('int-registration'), 'Checking IRIS…', () =>
+    fillFromPanel(
+      $('int-report'),
+      (_s, at) => interventionFields('registration', at, new Date(), staffName),
+      null,
+      true,
+      checkRegistration,
+      'registration',
+    ));
+});
+
 async function checkRegistration(s, report) {
-  // "fill anyway" lets one fill through; the next registration is checked again.
   if (registrationConfirmed.delete(s.id)) return true;
+  setBusyText('Checking duplicates…');
   let found;
   try {
     found = await runInIris(findIrisRegistrations, [individualEntity || null]);
   } catch (e) {
     found = null;
   }
+  if (found && found.ok) {
+    if (found.schema && JSON.stringify(found.schema) !== JSON.stringify(registrationSchema)) {
+      registrationSchema = found.schema;
+      chrome.storage.local.set({ registrationSchema });
+    }
+    registrationsFound.set(s.id, found.matches);
+    if (s.id === selectedId) {
+      renderInterventions(s);
+      renderTabs();
+    }
+  }
   if (!found || !found.ok || !found.matches.length) return true;
-  const li = document.createElement('li');
-  li.className = 'error';
-  const dates = found.matches.map((m) => formatDate(m.date) || 'no date');
-  li.append(`${found.name || 'This person'} already has ${found.matches.length > 1 ? 'registrations' : 'a registration'} in IRIS (${dates.join(', ')}). Nothing was filled: close this form without saving. `);
+
+  const dates = found.matches.map((m) => formatDate(m.date) || 'no date').join(', ');
+  const actions = [];
   found.matches.forEach((m, i) => {
-    const link = document.createElement('a');
-    link.href = m.url;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.textContent = found.matches.length > 1 ? `Open ${i + 1}` : 'Open it';
-    li.append(link, ' · ');
+    actions.push(makeActionBtn(
+      found.matches.length > 1 ? `Open #${i + 1}` : 'Open in IRIS',
+      () => openRecordInIris(m.entity, m.id, m.url),
+    ));
+    actions.push(makeExtLink(m.url, 'Open in new tab'));
   });
   const anyway = document.createElement('button');
   anyway.type = 'button';
-  anyway.className = 'link';
-  anyway.textContent = 'fill anyway';
+  anyway.className = 'link-xs';
+  anyway.textContent = 'Fill anyway';
   anyway.addEventListener('click', () => {
     registrationConfirmed.add(s.id);
     $('int-registration').click();
   });
-  li.append(anyway);
-  report.replaceChildren(li);
+  actions.push(anyway);
+
+  say(
+    report,
+    `${found.name || fullName(s)} already has ${found.matches.length > 1 ? 'registrations' : 'a registration'} in IRIS (${dates}). Nothing was filled — close this form without saving.`,
+    'error',
+    actions,
+  );
   return false;
 }
 
-$('int-course').addEventListener('click', () =>
-  fillFromPanel($('int-report'), (_s, at) => interventionFields('course', at, new Date(), staffName), null, true));
+$('int-course').addEventListener('click', () => {
+  if (!currentStudent) return;
+  const typed = $('course-date').value.trim();
+  const parsed = parseTypedDate(typed);
+  if (typed && !parsed) {
+    $('course-date').classList.add('bad');
+    $('course-date').focus();
+    say($('int-report'), 'Invalid course date — enter as dd/mm/yyyy or clear the date box.', 'error');
+    return;
+  }
+  courseDateDraft = parsed ? typedDate(parsed) : { iso: '', typed: '' };
+  runAction($('int-course'), 'Checking IRIS…', () =>
+    fillFromPanel(
+      $('int-report'),
+      (_s, at) => interventionFields('course', at, new Date(), staffName, courseDateDraft.iso || null),
+      null,
+      true,
+      null,
+      'course',
+    ));
+});
 
-// The Auto Address box sits in its own frame, so look in all of them.
+$('int-outcome').addEventListener('click', () => {
+  if (!draft) return;
+  // Sync latest live input values before sending (e.g. if triggered via Ctrl+Enter)
+  draft.start = readDateInput($('out-start'));
+  draft.intervention = readDateInput($('out-date'));
+  if (notesEditing) draft.caseNotes = $('out-notes-input').value;
+
+  if (draft.start.typed.trim() && !draft.start.iso) {
+    setDateBox($('out-start'), draft.start, true);
+    $('out-start').focus();
+    say($('outcome-report'), 'Invalid employment start date — enter as dd/mm/yyyy.', 'error');
+    return;
+  }
+  if (draft.intervention.typed.trim() && !draft.intervention.iso) {
+    setDateBox($('out-date'), draft.intervention, true);
+    $('out-date').focus();
+    say($('outcome-report'), 'Invalid intervention date — enter as dd/mm/yyyy.', 'error');
+    return;
+  }
+  runAction($('int-outcome'), 'Checking IRIS…', fillOutcome);
+});
+
+function rememberOutcomeChoices(sent, results) {
+  const filled = (key) => results.some((r) => r.key === key && r.status === 'filled');
+  if (sent.text && sent.occupation && filled('occupation')) {
+    occupationMemory = { ...occupationMemory, [occupationKey(sent.text)]: { option: sent.occupation, text: sent.text } };
+  }
+  if (sent.contract && filled('contract')) {
+    contractMemory = { ...contractMemory, [sent.employmentType || 'unknown']: sent.contract };
+  }
+  chrome.storage.local.set({ occupationMemory, contractMemory });
+  updateMemorySummary();
+  if (draft) suggestInto(draft);
+}
+
+async function fillOutcome() {
+  if (!draft || !currentStudent) return;
+  const report = $('outcome-report');
+  try {
+    if (!(await ensureInterventionForm(currentStudent, report))) return;
+    setBusyText('Reading IRIS lists…');
+    await refreshIrisLists();
+    if (!draft) return;
+    setBusyText('Filling outcome…');
+    const sent = {
+      ...draft,
+      startDate: draft.start.iso,
+      interventionDate: draft.intervention.iso,
+      staffName,
+      economicStatus: draft.economicStatus,
+      caseNotes: draft.caseNotesEdited ? draft.caseNotes : undefined,
+    };
+    const result = await runInIris(fillIrisForm, [outcomeFields(sent)]);
+    if (result && result.ok) {
+      takeLists(result.results);
+      rememberOutcomeChoices(sent, result.results);
+      if (result.results.some((r) => ['economic_status', 'employment_start', 'occupation', 'status_change'].includes(r.key) && r.status === 'filled')) {
+        outcomeFilled = { ...outcomeFilled, [sent.studentId]: new Date().toISOString() };
+        chrome.storage.local.set({ outcomeFilled });
+        markDone(sent.studentId, 'outcome');
+        updateMemorySummary();
+        refreshWorkingBadge();
+        if (listMode === 'working') applyWorkingFilterAndRender();
+        renderPersonWorkspace();
+      }
+    }
+    const econHint = draft.employmentType === 'ce_tus'
+      ? 'CE / TUS: choose Current Economic Status above or on the form'
+      : 'not set in CRM — choose Current Economic Status above or on the form';
+    renderReport(report, result, {
+      intervention_date: 'no date: type it above as dd/mm/yyyy',
+      economic_status: econHint,
+      employment_start: 'no date: type it above as dd/mm/yyyy',
+      occupation: 'not chosen: choose it above or on the form',
+      contract: 'not chosen: choose it above or on the form',
+    }, 'outcome');
+  } catch (e) {
+    renderReport(report, { ok: false, error: String(e && e.message || e) });
+  }
+}
+
 async function typeAddress(tabId, query) {
   if (!query) return 'skipped';
   try {
@@ -1022,8 +2566,27 @@ async function typeAddress(tabId, query) {
   }
 }
 
-// `emptyText` words an empty field better than "nothing in the CRM", by field key.
-function renderReport(list, result, emptyText = {}) {
+// ---------- Reports ----------
+const STATUS_TEXT = {
+  filled: 'filled',
+  empty: 'nothing in the CRM',
+  'not-found': 'field not found on the form',
+  error: 'IRIS refused the value',
+  kept: 'already filled, left as is',
+  choose: 'more than one option, choose by hand',
+  'no-match': 'no matching option in IRIS, choose by hand',
+  'other-year': 'filled with another year, check it',
+  cleared: 'IRIS cleared the value, fill it by hand',
+};
+
+const AFTER_TEXT = {
+  individual: 'Review & save in IRIS, then continue to Registration.',
+  registration: 'Review the form and save it in IRIS.',
+  course: 'Pick the course details on the form and save in IRIS.',
+  outcome: 'Review the form and save it in IRIS.',
+};
+
+function renderReport(list, result, emptyText = {}, step = '') {
   const item = (text, cls) => {
     const li = document.createElement('li');
     li.textContent = text;
@@ -1032,34 +2595,145 @@ function renderReport(list, result, emptyText = {}) {
   };
   if (!result || !result.ok) {
     const message = result && result.error === 'no-form'
-      ? 'Open the IRIS form first, then press the button again.'
+      ? 'Open IRIS in this tab first, then press the button again.'
       : `Could not fill: ${(result && result.error) || 'unknown error'}. Is the IRIS tab active?`;
     list.replaceChildren(item(message, 'error'));
     return;
   }
-  const text = {
-    filled: 'filled',
-    empty: 'nothing in the CRM',
-    'not-found': 'field not found on the form',
-    error: 'IRIS refused the value',
-    kept: 'already filled, left as is',
-    choose: 'more than one option, choose by hand',
-    'no-match': 'no such option in IRIS, choose by hand',
-    'other-year': 'filled with another year, check it',
-    cleared: 'IRIS cleared the value, fill it by hand',
-  };
-  const lines = result.results.map((r) => {
-    const said = (r.status === 'empty' && emptyText[r.key]) || text[r.status];
-    return item(`${FIELD_NAMES[r.key]}: ${said}${r.message ? ` (${r.message})` : ''}`, r.status);
-  });
-  if (result.address === 'picked') lines.push(item('Auto Address: the only suggestion was picked, check the address lines', 'filled'));
-  if (result.address === 'typed') lines.push(item('Auto Address: typed, pick the address from the IRIS list', 'filled'));
-  if (result.address === 'not-found') {
-    lines.push(item('Auto Address: box not found, type the Eircode there by hand', 'not-found'));
-    if (result.frames && result.frames.length) lines.push(item(`Frames on the page: ${result.frames.join(', ')}`, 'hint'));
+
+  const lines = result.results.map((r) => ({
+    status: r.status,
+    text: `${FIELD_NAMES[r.key] || r.key}: ${(r.status === 'empty' && emptyText[r.key]) || STATUS_TEXT[r.status]}${r.message ? ` (${r.message})` : ''}`,
+  }));
+  if (result.address === 'picked') lines.push({ status: 'filled', text: 'Auto Address: single match picked — check the address lines' });
+  if (result.address === 'typed') lines.push({ status: 'choose', text: 'Auto Address: pick the address from the IRIS dropdown' });
+  if (result.address === 'not-found') lines.push({ status: 'not-found', text: 'Auto Address: box not found — enter Eircode manually' });
+
+  const filled = lines.filter((l) => l.status === 'filled').length;
+  const issues = lines.filter((l) => l.status !== 'filled' && l.status !== 'kept');
+
+  const summary = document.createElement('li');
+  summary.className = issues.length ? 'summary has-issues' : 'summary';
+  const ok = document.createElement('span');
+  ok.className = 'ok';
+  ok.textContent = `✓ ${filled} filled`;
+  summary.append(ok);
+  if (issues.length) {
+    const warn = document.createElement('span');
+    warn.className = 'warn';
+    warn.textContent = `⚠ ${issues.length} to check`;
+    summary.append(warn);
   }
-  lines.push(item('Check the form, finish the rest and save in IRIS.', ''));
-  list.replaceChildren(...lines);
+
+  const out = [summary, ...issues.map((l) => item(l.text, 'issue'))];
+
+  const details = document.createElement('details');
+  const label = document.createElement('summary');
+  label.textContent = `All ${lines.length} fields`;
+  const all = document.createElement('ul');
+  all.append(...lines.map((l) => item(l.text, l.status)));
+  if (result.address === 'not-found' && result.frames && result.frames.length) {
+    all.append(item(`Frames on page: ${result.frames.join(', ')}`, 'kept'));
+  }
+  details.append(label, all);
+  const more = document.createElement('li');
+  more.append(details);
+  out.push(more);
+
+  const nextRow = document.createElement('li');
+  nextRow.className = 'next-row';
+  const hint = document.createElement('span');
+  hint.textContent = AFTER_TEXT[step] || 'Check the form and save in IRIS.';
+  nextRow.append(hint);
+  if (step === 'individual') {
+    nextRow.append(makeActionBtn('Interventions →', () => switchTab('interventions', true)));
+  }
+  out.push(nextRow);
+
+  list.replaceChildren(...out);
 }
+
+// ---------- Keyboard Navigation ----------
+$('search').addEventListener('keydown', (e) => {
+  if (!students.length) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const step = e.key === 'ArrowDown' ? 1 : -1;
+    focusIndex = Math.max(0, Math.min(students.length - 1, (focusIndex < 0 && step < 0 ? 0 : focusIndex + step)));
+    renderResults();
+    const li = $('results').children[focusIndex];
+    if (li) li.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault();
+    const s = students[focusIndex >= 0 ? focusIndex : 0];
+    if (s) select(s.id);
+  }
+});
+
+function isTypingTarget(el) {
+  return Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable));
+}
+
+document.addEventListener('keydown', (e) => {
+  if ($('main').hidden) return;
+
+  // Ctrl+K or '/' focuses search from anywhere
+  if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') || (e.key === '/' && !isTypingTarget(document.activeElement))) {
+    e.preventDefault();
+    toggleSettings(false);
+    setView('list');
+    const input = $('search');
+    input.focus();
+    input.select();
+    return;
+  }
+
+  // Escape closes settings -> clears search -> returns to list
+  if (e.key === 'Escape') {
+    if (!$('settings').hidden) {
+      e.preventDefault();
+      toggleSettings(false);
+      return;
+    }
+    if (activeView === 'list' && document.activeElement === $('search') && $('search').value) {
+      e.preventDefault();
+      $('search-clear').click();
+      return;
+    }
+    if (activeView === 'person') {
+      e.preventDefault();
+      setView('list');
+      return;
+    }
+  }
+
+  // Alt+Left / Alt+Right (or [ / ] outside inputs): Prev / Next person in queue
+  if (activeView === 'person' && !e.ctrlKey && !e.metaKey) {
+    if ((e.altKey && e.key === 'ArrowLeft') || (!e.altKey && e.key === '[' && !isTypingTarget(document.activeElement))) {
+      e.preventDefault();
+      stepQueue(-1);
+      return;
+    }
+    if ((e.altKey && e.key === 'ArrowRight') || (!e.altKey && e.key === ']' && !isTypingTarget(document.activeElement))) {
+      e.preventDefault();
+      stepQueue(1);
+      return;
+    }
+  }
+
+  // Ctrl+Enter / Cmd+Enter runs the active tab's primary fill button
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && activeView === 'person' && currentStudent) {
+    const panel = activeTab === 'individual'
+      ? $('panel-individual')
+      : activeTab === 'interventions'
+        ? $('panel-interventions')
+        : $('panel-outcome');
+    const btn = panel.querySelector('button.primary[data-action-btn]') || panel.querySelector('button[data-action-btn]');
+    if (btn && !btn.disabled && !panel.hidden && !btn.closest('[hidden]')) {
+      e.preventDefault();
+      btn.click();
+    }
+  }
+});
 
 start();
