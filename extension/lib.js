@@ -662,9 +662,11 @@ export function isStrongMatch(match) {
  * Runs inside the IRIS page (main world). Says which kind of form is open:
  * 'individual' (has First Name and Last Name), 'intervention' (has Intervention
  * Type), 'other' for any other form, 'page' for IRIS without a form, 'none' when not IRIS.
- * Also reports `recordId` (lowercase GUID without braces) and `recordName` when available.
+ * Also reports `recordId`, `recordName`, and — when on an individual or
+ * intervention form — learns `individualSchema` / `registrationSchema` so fresh
+ * installs start checking IRIS immediately without needing a separate step.
  */
-export function irisFormInfo() {
+export function irisFormInfo(knownIndividualEntity = '') {
   const Xrm = window.Xrm;
   if (!Xrm) return { kind: 'none' };
   const page = Xrm.Page;
@@ -672,11 +674,13 @@ export function irisFormInfo() {
   if (!page || !page.ui || !page.ui.controls || !page.data || !page.data.entity) return { kind: 'page' };
   const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const controls = (page.ui.controls.get() || []).filter((c) => typeof c.getLabel === 'function');
+  const withAttr = controls.filter((c) => typeof c.getAttribute === 'function' && c.getAttribute());
   const labels = new Set(controls.map((c) => norm(c.getLabel())));
   let kind = 'other';
   if (labels.has('interventiontype')) kind = 'intervention';
   else if (labels.has('firstname') && labels.has('lastname')) kind = 'individual';
   const isNew = typeof page.ui.getFormType === 'function' && page.ui.getFormType() === 1;
+  const entity = page.data.entity.getEntityName();
   const rawId = typeof page.data.entity.getId === 'function' ? page.data.entity.getId() : '';
   const recordId = String(rawId || '').replace(/[{}]/g, '').toLowerCase();
   let recordName = '';
@@ -689,13 +693,64 @@ export function irisFormInfo() {
   }
   if (!recordName && kind === 'individual') {
     const valOf = (want) => {
-      const c = controls.find((x) => norm(x.getLabel()) === want && typeof x.getAttribute === 'function' && x.getAttribute());
+      const c = withAttr.find((x) => norm(x.getLabel()) === want);
       const a = c && c.getAttribute();
       return a && typeof a.getValue === 'function' ? String(a.getValue() || '').trim() : '';
     };
     recordName = `${valOf('firstname')} ${valOf('lastname')}`.trim();
   }
-  return { kind, isNew, entity: page.data.entity.getEntityName(), recordId, recordName };
+  const attrName = (wantLabels) => {
+    const wanted = wantLabels.map(norm);
+    const c = withAttr.find((x) => wanted.includes(norm(x.getLabel())));
+    const a = c && c.getAttribute();
+    return a && typeof a.getName === 'function' ? a.getName() : null;
+  };
+  let individualSchema = null;
+  if (kind === 'individual') {
+    const f = {
+      first: attrName(['First Name']),
+      last: attrName(['Last Name']),
+      email: attrName(['Email']),
+      phone: attrName(['Mobile No.', 'Mobile No', 'Mobile Phone']),
+      dob: attrName(['Date of Birth']),
+    };
+    if (f.first && f.last) individualSchema = { entity, f };
+  }
+  let registrationSchema = null;
+  if (kind === 'intervention' && knownIndividualEntity) {
+    const attrOf = (label) => {
+      const c = withAttr.find((x) => norm(x.getLabel()) === norm(label));
+      return c ? c.getAttribute() : null;
+    };
+    const typeAttr = attrOf('Intervention Type');
+    const notesAttr = attrOf('Case Notes');
+    const dateAttr = attrOf('Date of Intervention');
+    if (typeAttr && notesAttr && typeof typeAttr.getOptions === 'function' && typeof typeAttr.getName === 'function' && typeof notesAttr.getName === 'function') {
+      const oneToOne = (typeAttr.getOptions() || []).find((o) => norm(o.text) === norm('One-to-one meeting'));
+      const indHit = withAttr.find((c) => {
+        const types = typeof c.getEntityTypes === 'function' ? (c.getEntityTypes() || []) : [];
+        if (types.includes(knownIndividualEntity)) return true;
+        const a = c.getAttribute();
+        const v = a && typeof a.getValue === 'function' ? a.getValue() : null;
+        return Array.isArray(v) && v[0] && v[0].entityType === knownIndividualEntity;
+      });
+      const indAttr = indHit && indHit.getAttribute();
+      if (oneToOne && indAttr && typeof indAttr.getName === 'function') {
+        registrationSchema = {
+          entity,
+          individual: indAttr.getName(),
+          type: typeAttr.getName(),
+          oneToOne: oneToOne.value,
+          notes: notesAttr.getName(),
+          date: dateAttr && typeof dateAttr.getName === 'function' ? dateAttr.getName() : '',
+        };
+      }
+    }
+  }
+  const out = { kind, isNew, entity, recordId, recordName };
+  if (individualSchema) out.individualSchema = individualSchema;
+  if (registrationSchema) out.registrationSchema = registrationSchema;
+  return out;
 }
 
 /**

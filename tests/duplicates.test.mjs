@@ -67,19 +67,35 @@ test('phone tail and the query from a student', () => {
   assert.equal(duplicateQuery({ first_name: 'A', dob: 'junk' }).dob, '');
 });
 
-test('which form is open (including recordId and recordName)', async () => {
+test('which form is open (including recordId, recordName, and learned schemas)', async () => {
   assert.equal((await inPage(undefined, () => irisFormInfo())).kind, 'none');
   assert.equal((await inPage({}, () => irisFormInfo())).kind, 'page');
+  const expectedSchema = {
+    entity: 'contact',
+    f: { first: 'firstname', last: 'lastname', email: 'emailaddress1', phone: 'mobilephone', dob: 'birthdate' },
+  };
   assert.deepEqual(await inPage(fakeForm({ labels: INDIVIDUAL }).Xrm, () => irisFormInfo()), {
-    kind: 'individual', isNew: true, entity: 'contact', recordId: '', recordName: '',
+    kind: 'individual', isNew: true, entity: 'contact', recordId: '', recordName: '', individualSchema: expectedSchema,
   });
   const savedInd = fakeForm({ labels: INDIVIDUAL, id: '{ABC-123}', formType: 2, primaryName: 'Anna Kowalska' }).Xrm;
   assert.deepEqual(await inPage(savedInd, () => irisFormInfo()), {
-    kind: 'individual', isNew: false, entity: 'contact', recordId: 'abc-123', recordName: 'Anna Kowalska',
+    kind: 'individual', isNew: false, entity: 'contact', recordId: 'abc-123', recordName: 'Anna Kowalska', individualSchema: expectedSchema,
   });
   const intervention = fakeForm({ labels: [['Action', 'a'], ['Intervention Type', 'b']], formType: 2, id: '{INT-1}' }).Xrm;
   assert.deepEqual(await inPage(intervention, () => irisFormInfo()), {
     kind: 'intervention', isNew: false, entity: 'contact', recordId: 'int-1', recordName: '',
+  });
+  // On an intervention form with knownIndividualEntity, irisFormInfo also learns registrationSchema.
+  const { Xrm: regXrm } = registrationForm();
+  const regInfo = await inPage(regXrm, () => irisFormInfo('contact'));
+  assert.equal(regInfo.kind, 'intervention');
+  assert.deepEqual(regInfo.registrationSchema, {
+    entity: 'sic_intervention',
+    individual: 'sic_individualid',
+    type: 'sic_type',
+    oneToOne: 7,
+    notes: 'sic_notes',
+    date: 'sic_date',
   });
   assert.equal((await inPage(fakeForm({ labels: [['Name', 'n']] }).Xrm, () => irisFormInfo())).kind, 'other');
 });

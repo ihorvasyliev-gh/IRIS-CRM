@@ -17,7 +17,7 @@
       <span id="version" class="ver"></span>
     </div>
     <div class="top-actions">
-      <button id="refresh-iris" type="button" class="icon-btn" hidden title="Refresh IRIS status &amp; duplicate check" aria-label="Refresh IRIS status">
+      <button id="refresh-iris" type="button" class="icon-btn" hidden title="Refresh CRM list &amp; IRIS status" aria-label="Refresh CRM list and IRIS status">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.65 4.35A7.96 7.96 0 0 0 10 2a8 8 0 1 0 7.75 10h-1.66a6.4 6.4 0 1 1-1.6-6.51L12 8h6V2l-2.35 2.35Z" fill="currentColor"/></svg>
       </button>
       <button id="open-settings" type="button" class="icon-btn" hidden aria-expanded="false" aria-controls="settings" title="Settings" aria-label="Settings">
@@ -96,7 +96,8 @@
         </div>
 
         <div class="settings-group">
-          <span class="field-label">Browser memory</span>
+          <span class="field-label">Browser memory &amp; IRIS</span>
+          <p id="iris-diag" class="hint-xs"></p>
           <p id="memory-summary" class="hint-xs"></p>
           <div class="inline-actions">
             <button id="clear-occ-memory" type="button" class="mini-btn">Clear occupations</button>

@@ -141,13 +141,14 @@ let individualEntity = '';
 let individualSchema = null;
 let registrationSchema = null;
 
-// Active IRIS tab state
-let formInfo = { kind: 'none' };
+// Active IRIS tab state ('' forces initial renderFormInfo even when IRIS is not open)
+let formInfo = { kind: '' };
 let pendingInfo = null;
 
 // Async/UI helpers
 let searchSeq = 0;
 let searchTimer = null;
+let lastSearchAt = 0;
 let staffTimer = null;
 let toastTimer = null;
 let actionBusy = false;
@@ -399,6 +400,14 @@ function updateMemorySummary() {
   const occCount = Object.keys(occupationMemory).length;
   const tickCount = Object.keys(outcomeFilled).length;
   $('memory-summary').textContent = `${occCount} occupation ${occCount === 1 ? 'mapping' : 'mappings'} remembered · ${tickCount} ${tickCount === 1 ? 'outcome' : 'outcomes'} ticked as entered.`;
+  const diag = $('iris-diag');
+  if (diag) {
+    const indStatus = individualSchema && individualSchema.entity
+      ? `Individual fields learned (${individualSchema.entity})`
+      : 'Individual fields not learned yet — open any Individual in IRIS once';
+    const regStatus = registrationSchema ? ' · Registration check ready' : '';
+    diag.textContent = `IRIS: ${indStatus}${regStatus}.`;
+  }
 }
 
 function wireTwoStepReset(button, defaultText, confirmText, onConfirm) {
@@ -447,19 +456,23 @@ wireTwoStepReset($('clear-outcome-ticks'), 'Clear outcome ticks', 'Click again t
   showToast('Outcome ticks cleared');
 });
 
-// ---------- Manual IRIS Refresh ----------
+// ---------- Manual CRM & IRIS Refresh ----------
 $('refresh-iris').addEventListener('click', async () => {
   const btn = $('refresh-iris');
   btn.classList.add('spinning');
   try {
-    await refreshFormInfo(true);
+    const jobs = [refreshFormInfo(true), refreshWorkingBadge(), runSearch()];
     if (selectedId) {
       dupChecks.delete(selectedId);
       registrationsFound.delete(selectedId);
-      await checkDuplicates(selectedId);
+      lastDuplicatesSig = '';
+      jobs.push(loadStudentEnrollments(selectedId), loadOutcome(selectedId));
     }
+    await Promise.all(jobs);
+    if (selectedId) await checkDuplicates(selectedId);
     if (draft) await refreshIrisLists();
-    showToast('IRIS status refreshed');
+    updateMemorySummary();
+    showToast('CRM & IRIS refreshed');
   } finally {
     btn.classList.remove('spinning');
   }
@@ -666,6 +679,7 @@ function makeOption(value, text) {
 async function runSearch() {
   if (!client) return;
   const seq = ++searchSeq;
+  lastSearchAt = Date.now();
   const query = $('search').value;
   $('search-spin').hidden = false;
   try {
@@ -1197,6 +1211,12 @@ function renderPersonCard(s) {
   } else if (check && check.state === 'done') {
     irisPill.className = 'status-pill accent';
     irisPill.textContent = 'Not in IRIS';
+  } else if (check && check.state === 'need-form') {
+    irisPill.className = 'status-pill warn';
+    irisPill.textContent = 'Open 1 record in IRIS';
+  } else if (check && check.state === 'error') {
+    irisPill.className = 'status-pill warn';
+    irisPill.textContent = 'IRIS check failed';
   }
   if (irisPill.textContent) badges.push(irisPill);
 
@@ -1709,19 +1729,28 @@ $('out-notes-reset').addEventListener('click', () => {
 });
 
 // ---------- IRIS Tab Communication & Navigation ----------
+async function getActiveTab() {
+  let [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab) [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return tab || null;
+}
+
+async function getIrisTabs() {
+  const tabs = await chrome.tabs.query({ url: 'https://*.dynamics.com/*' });
+  return tabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+}
+
 async function findIrisTab({ anyTab = false } = {}) {
-  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const active = await getActiveTab();
   if (active && isIrisUrl(active.url)) return { tab: active, isActive: true };
   if (!anyTab) return { tab: active || null, isActive: Boolean(active) };
-  const iris = (await chrome.tabs.query({ url: 'https://*.dynamics.com/*' }))
-    .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  const iris = await getIrisTabs();
   if (iris.length) return { tab: iris[0], isActive: false };
   return { tab: active || null, isActive: Boolean(active) };
 }
 
 async function switchToIrisTab() {
-  const iris = (await chrome.tabs.query({ url: 'https://*.dynamics.com/*' }))
-    .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  const iris = await getIrisTabs();
   if (!iris.length) {
     showToast('No IRIS tab found');
     return null;
@@ -1732,22 +1761,26 @@ async function switchToIrisTab() {
     try { await chrome.windows.update(target.windowId, { focused: true }); } catch (e) { /* ignore */ }
   }
   showToast('Switched to IRIS');
-  setTimeout(() => refreshFormInfo(true), 200);
+  setTimeout(() => refreshFormInfo(true), 250);
   return target;
 }
 
 $('iris-switch').addEventListener('click', switchToIrisTab);
 
+async function runInTab(tabId, func, args) {
+  const [{ result }] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func, args });
+  return result;
+}
+
 async function runInIris(func, args, { anyTab = false } = {}) {
   const { tab } = await findIrisTab({ anyTab });
   if (!tab) return { ok: false, error: 'no-form' };
-  const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', func, args });
-  return result;
+  return runInTab(tab.id, func, args);
 }
 
 async function openRecordInIris(entity, id, fallbackUrl = '') {
   try {
-    let { tab, isActive } = await findIrisTab({ anyTab: true });
+    const { tab, isActive } = await findIrisTab({ anyTab: true });
     if (tab && isIrisUrl(tab.url)) {
       if (!isActive) {
         await chrome.tabs.update(tab.id, { active: true });
@@ -1756,12 +1789,7 @@ async function openRecordInIris(entity, id, fallbackUrl = '') {
         }
       }
       if (entity && id) {
-        const [{ result }] = await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          world: 'MAIN',
-          func: openIrisRecord,
-          args: [entity, id],
-        });
+        const result = await runInTab(tab.id, openIrisRecord, [entity, id]);
         if (result && result.ok) {
           showToast('Opening record in IRIS…');
           setTimeout(() => refreshFormInfo(true), 900);
@@ -1814,10 +1842,32 @@ async function refreshIrisLists() {
   }
 }
 
+function maybeRefreshCrm(minAgeMs = 15000) {
+  if (!client || $('main').hidden) return;
+  if (Date.now() - lastSearchAt < minAgeMs) return;
+  refreshWorkingBadge();
+  runSearch();
+}
+
 window.addEventListener('focus', () => {
   if (!$('main').hidden) {
     refreshFormInfo(true);
     if (draft) refreshIrisLists();
+    maybeRefreshCrm(15000);
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !$('main').hidden) {
+    refreshFormInfo(true);
+    maybeRefreshCrm(15000);
+  }
+});
+
+window.addEventListener('online', () => {
+  if (!$('main').hidden) {
+    refreshFormInfo(true);
+    maybeRefreshCrm(0);
   }
 });
 
@@ -1856,9 +1906,50 @@ function markDone(id, step) {
 }
 
 // ---------- Form Info Polling ----------
+function absorbLearnedSchemas(info) {
+  if (!info) return false;
+  let learnedIndividual = false;
+  let storageChanged = false;
+  const patch = {};
+  if (info.kind === 'intervention' && info.entity && info.entity !== interventionEntity) {
+    interventionEntity = info.entity;
+    patch.interventionEntity = interventionEntity;
+    storageChanged = true;
+  }
+  if (info.kind === 'individual' && info.entity && info.entity !== individualEntity) {
+    individualEntity = info.entity;
+    patch.individualEntity = individualEntity;
+    storageChanged = true;
+  }
+  if (info.individualSchema && JSON.stringify(info.individualSchema) !== JSON.stringify(individualSchema)) {
+    const wasUnknown = !individualSchema;
+    individualSchema = info.individualSchema;
+    if (!individualEntity && individualSchema.entity) {
+      individualEntity = individualSchema.entity;
+      patch.individualEntity = individualEntity;
+    }
+    patch.individualSchema = individualSchema;
+    storageChanged = true;
+    if (wasUnknown) learnedIndividual = true;
+  }
+  if (info.registrationSchema && JSON.stringify(info.registrationSchema) !== JSON.stringify(registrationSchema)) {
+    registrationSchema = info.registrationSchema;
+    patch.registrationSchema = registrationSchema;
+    storageChanged = true;
+  }
+  if (storageChanged) {
+    chrome.storage.local.set(patch);
+    updateMemorySummary();
+  }
+  return learnedIndividual;
+}
+
 async function readFormInfo() {
   try {
-    const result = await runInIris(irisFormInfo, []);
+    const active = await getActiveTab();
+    if (!active || !isIrisUrl(active.url)) return { kind: 'none' };
+    const result = await runInTab(active.id, irisFormInfo, [individualEntity]);
+    if (result) absorbLearnedSchemas(result);
     return result && result.kind ? result : { kind: 'none' };
   } catch (e) {
     return { kind: 'none' };
@@ -1867,28 +1958,47 @@ async function readFormInfo() {
 
 async function refreshFormInfo(settle = false) {
   let info = { kind: 'none' };
-  try {
-    const result = await runInIris(irisFormInfo, []);
-    if (result && result.kind) info = result;
-  } catch (e) {
-    // Not an IRIS tab.
+  let learnedIndividual = false;
+  const active = await getActiveTab();
+
+  if (active && isIrisUrl(active.url)) {
+    try {
+      const result = await runInTab(active.id, irisFormInfo, [individualEntity]);
+      if (result && result.kind) {
+        info = result;
+        if (absorbLearnedSchemas(result)) learnedIndividual = true;
+      } else {
+        info = { kind: 'page' };
+      }
+    } catch (e) {
+      const msg = String((e && e.message) || e || '');
+      info = /cannot access|permission|host|blocked|not allowed/i.test(msg)
+        ? { kind: 'blocked', error: msg }
+        : { kind: 'page' };
+    }
+  } else {
+    const others = (await getIrisTabs()).filter((t) => !active || t.id !== active.id);
+    if (others.length) {
+      info = { kind: 'elsewhere' };
+      // On a fresh install, learn schemas quietly from any open IRIS tab in the background.
+      if (!individualSchema || !registrationSchema) {
+        for (const tab of others.slice(0, 4)) {
+          try {
+            const bg = await runInTab(tab.id, irisFormInfo, [individualEntity]);
+            if (bg && absorbLearnedSchemas(bg)) learnedIndividual = true;
+          } catch (e) {
+            // Tab may still be loading or sleeping.
+          }
+        }
+      }
+    }
   }
-  if (info.kind === 'none') {
-    const others = await chrome.tabs.query({ url: 'https://*.dynamics.com/*' });
-    if (others.length) info = { kind: 'elsewhere' };
-  }
-  if (info.kind === 'intervention' && info.entity && info.entity !== interventionEntity) {
-    interventionEntity = info.entity;
-    chrome.storage.local.set({ interventionEntity });
-  }
-  if (info.kind === 'individual' && info.entity && info.entity !== individualEntity) {
-    individualEntity = info.entity;
-    chrome.storage.local.set({ individualEntity });
-  }
+
   const changed = info.kind !== formInfo.kind
     || info.isNew !== formInfo.isNew
     || (info.recordId || '') !== (formInfo.recordId || '')
-    || (info.recordName || '') !== (formInfo.recordName || '');
+    || (info.recordName || '') !== (formInfo.recordName || '')
+    || (info.error || '') !== (formInfo.error || '');
   if (changed && !settle) {
     const same = pendingInfo
       && pendingInfo.kind === info.kind
@@ -1903,7 +2013,16 @@ async function refreshFormInfo(settle = false) {
     renderFormInfo();
     if (info.kind === 'intervention' && draft) refreshIrisLists();
   }
-  if (info.kind !== 'none' && selectedId && !dupChecks.has(selectedId)) checkDuplicates(selectedId);
+
+  // Auto-run or auto-retry duplicate check when IRIS becomes ready or schema is learned.
+  if (selectedId && info.kind !== 'none' && info.kind !== 'blocked') {
+    const cur = dupChecks.get(selectedId);
+    const shouldCheck = !cur
+      || cur.state === 'no-iris'
+      || (cur.state === 'need-form' && (info.kind === 'individual' || Boolean(individualSchema)))
+      || (learnedIndividual && cur.state !== 'done' && cur.state !== 'checking');
+    if (shouldCheck) checkDuplicates(selectedId);
+  }
 }
 
 function renderFormInfo() {
@@ -1918,7 +2037,9 @@ function renderFormInfo() {
       ? 'page'
       : formInfo.kind === 'elsewhere'
         ? 'elsewhere'
-        : 'none';
+        : formInfo.kind === 'blocked'
+          ? 'blocked'
+          : 'none';
 
   switchBtn.hidden = formInfo.kind !== 'elsewhere';
 
@@ -1932,6 +2053,8 @@ function renderFormInfo() {
       strong.textContent = `${formInfo.isNew ? 'New ' : ''}Intervention`;
     }
     text.replaceChildren('IRIS: ', strong);
+  } else if (formInfo.kind === 'blocked') {
+    text.textContent = 'IRIS blocked — allow Site access in extensions';
   } else {
     text.textContent = {
       other: 'IRIS: another form',
@@ -1948,10 +2071,15 @@ function renderFormInfo() {
 }
 
 setInterval(() => {
-  if (document.visibilityState === 'visible' && !$('main').hidden) refreshFormInfo();
+  if (document.visibilityState === 'visible' && !$('main').hidden) {
+    refreshFormInfo();
+    maybeRefreshCrm(60000);
+  }
 }, 2200);
 chrome.tabs.onActivated.addListener(() => { if (!$('main').hidden) refreshFormInfo(true); });
-chrome.tabs.onUpdated.addListener((_tabId, change) => { if (change.status === 'complete' && !$('main').hidden) refreshFormInfo(true); });
+chrome.tabs.onUpdated.addListener((_tabId, change) => {
+  if ((change.status === 'complete' || change.url) && !$('main').hidden) refreshFormInfo(true);
+});
 
 // ---------- Duplicates & Registrations Lookups ----------
 async function checkDuplicates(id) {
@@ -1963,24 +2091,49 @@ async function checkDuplicates(id) {
     renderPersonCard(s);
     renderDuplicates();
   }
-  let result;
-  try {
-    result = await runInIris(findIrisDuplicates, [duplicateQuery(s), individualSchema], { anyTab: true });
-  } catch (e) {
-    result = { ok: false, error: String(e && e.message || e) };
+
+  // Collect candidate IRIS tabs (active IRIS tab first, then other open IRIS tabs).
+  const active = await getActiveTab();
+  const irisTabs = await getIrisTabs();
+  const candidates = [];
+  if (active && isIrisUrl(active.url)) candidates.push(active);
+  for (const t of irisTabs) {
+    if (!candidates.some((c) => c.id === t.id)) candidates.push(t);
   }
+
+  if (!candidates.length) {
+    dupChecks.set(id, { state: 'no-iris', confirmed });
+    if (id === selectedId) {
+      renderPersonCard(s);
+      renderDuplicates();
+    }
+    return;
+  }
+
+  const query = duplicateQuery(s);
+  let result = null;
+  for (const tab of candidates) {
+    try {
+      const attempt = await runInTab(tab.id, findIrisDuplicates, [query, individualSchema]);
+      result = attempt;
+      if (attempt && attempt.ok) break;
+      // If we don't know the schema yet, try any other open IRIS tab in case an Individual form is open there.
+      if (!individualSchema && attempt && (attempt.error === 'no-form' || attempt.error === 'not-individual')) continue;
+      break;
+    } catch (e) {
+      result = { ok: false, error: String((e && e.message) || e) };
+    }
+  }
+
   if (result && result.ok) {
     dupChecks.set(id, { state: 'done', matches: result.matches, confirmed });
-    if (result.schema && JSON.stringify(result.schema) !== JSON.stringify(individualSchema)) {
-      individualSchema = result.schema;
-      chrome.storage.local.set({ individualSchema });
+    if (result.schema) {
+      absorbLearnedSchemas({ kind: 'individual', entity: result.schema.entity, individualSchema: result.schema });
     }
     const ids = [...new Set(result.matches.filter(isStrongMatch).map((m) => m.id))];
     if (ids.length === 1) lookUpRegistrations(id, ids[0]);
-  } else if (!result || result.error === 'no-form') {
-    dupChecks.delete(id);
-  } else if (result.error === 'not-individual') {
-    dupChecks.set(id, { state: 'skip', confirmed });
+  } else if (!result || result.error === 'no-form' || result.error === 'not-individual') {
+    dupChecks.set(id, { state: 'need-form', confirmed });
   } else {
     dupChecks.set(id, { state: 'error', error: result.error, confirmed });
   }
@@ -2027,7 +2180,7 @@ function renderDuplicates() {
   const box = $('dup');
   const s = currentStudent;
   const found = selectedId ? dupChecks.get(selectedId) : null;
-  const check = found && found.state !== 'skip' ? found : null;
+  const check = found || null;
   const sig = JSON.stringify([selectedId, check, formInfo.kind, formInfo.recordId]);
   if (sig === lastDuplicatesSig) return;
   lastDuplicatesSig = sig;
@@ -2043,9 +2196,58 @@ function renderDuplicates() {
     box.textContent = 'Checking IRIS for existing records…';
     return;
   }
-  if (check.state === 'error') {
+  if (check.state === 'no-iris') {
     box.className = 'dup-card info';
-    box.textContent = `Could not check IRIS for duplicates (${check.error}).`;
+    const head = document.createElement('div');
+    head.className = 'dup-head';
+    head.textContent = 'IRIS is not open in this browser window/profile.';
+    const foot = document.createElement('p');
+    foot.className = 'dup-foot';
+    foot.textContent = 'Open IRIS in a tab in this same Edge/Chrome profile to check whether this person already exists.';
+    const actions = document.createElement('div');
+    actions.className = 'dup-actions';
+    actions.append(makeActionBtn('Check again', () => {
+      refreshFormInfo(true);
+      if (selectedId) checkDuplicates(selectedId);
+    }));
+    box.replaceChildren(head, foot, actions);
+    return;
+  }
+  if (check.state === 'need-form') {
+    box.className = 'dup-card warn';
+    const head = document.createElement('div');
+    head.className = 'dup-head';
+    head.textContent = 'One-time IRIS setup in this browser';
+    const foot = document.createElement('p');
+    foot.className = 'dup-foot';
+    foot.textContent = 'Open any Individual record (or New Individual) in IRIS once so the panel learns IRIS fields. After that, duplicate checks work automatically from any IRIS page.';
+    const actions = document.createElement('div');
+    actions.className = 'dup-actions';
+    if (formInfo.kind === 'elsewhere') actions.append(makeActionBtn('Switch to IRIS', switchToIrisTab, true));
+    actions.append(makeActionBtn('Check again', () => {
+      refreshFormInfo(true);
+      if (selectedId) checkDuplicates(selectedId);
+    }, formInfo.kind !== 'elsewhere'));
+    box.replaceChildren(head, foot, actions);
+    return;
+  }
+  if (check.state === 'error') {
+    box.className = 'dup-card warn';
+    const head = document.createElement('div');
+    head.className = 'dup-head';
+    head.textContent = 'Could not check IRIS';
+    const foot = document.createElement('p');
+    foot.className = 'dup-foot';
+    foot.textContent = /cannot access|permission|host|blocked|not allowed/i.test(check.error || '')
+      ? `${check.error}. Check Site access for “CRM → IRIS” in edge://extensions (allow on *.dynamics.com).`
+      : `IRIS returned: ${check.error || 'unknown error'}.`;
+    const actions = document.createElement('div');
+    actions.className = 'dup-actions';
+    actions.append(makeActionBtn('Retry', () => {
+      refreshFormInfo(true);
+      if (selectedId) checkDuplicates(selectedId);
+    }, true));
+    box.replaceChildren(head, foot, actions);
     return;
   }
   if (!check.matches.length) {
