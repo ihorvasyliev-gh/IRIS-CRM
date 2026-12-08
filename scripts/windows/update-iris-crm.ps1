@@ -23,6 +23,7 @@ $StartupShortcutName = 'IRIS-CRM-AutoUpdate.lnk'
 $ExtDir = Join-Path $InstallRoot 'extension'
 $LogFile = Join-Path $InstallRoot 'updater.log'
 $InstalledScript = Join-Path $InstallRoot 'update-iris-crm.ps1'
+$SilentLauncher = Join-Path $InstallRoot 'run-update-silent.js'
 $BaseDownloadUrl = "https://github.com/$Repo/releases/latest/download"
 $WebHeaders = @{
     'User-Agent'    = 'IRIS-CRM-Updater/1.0'
@@ -120,21 +121,79 @@ function Write-HelperBatchFiles {
         'pause'
     ) -join "`r`n"
     [System.IO.File]::WriteAllText($uninstallCmdPath, "$uninstallCmd`r`n", [System.Text.Encoding]::ASCII)
+
+    # GUI-subsystem JScript launcher so PowerShell starts with SW_HIDE (0) and never flashes a console window.
+    $silentJs = @(
+        'var fso = new ActiveXObject("Scripting.FileSystemObject");',
+        'var dir = fso.GetParentFolderName(WScript.ScriptFullName);',
+        'var ps1 = fso.BuildPath(dir, "update-iris-crm.ps1");',
+        'if (!fso.FileExists(ps1)) {',
+        '  WScript.Quit(0);',
+        '}',
+        'var shell = new ActiveXObject("WScript.Shell");',
+        'var psExe = shell.ExpandEnvironmentStrings("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");',
+        'var cmd = ''"'' + psExe + ''" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "'' + ps1 + ''" -Quiet'';',
+        'var code = shell.Run(cmd, 0, true);',
+        'WScript.Quit(code);'
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText($SilentLauncher, "$silentJs`r`n", [System.Text.Encoding]::ASCII)
+}
+
+function Test-SilentWScript {
+    $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    if (-not (Test-Path -LiteralPath $wscriptExe -PathType Leaf)) {
+        return $false
+    }
+    $probe = Join-Path $InstallRoot '.wscript-probe.js'
+    try {
+        [System.IO.File]::WriteAllText($probe, "WScript.Quit(0);`r`n", [System.Text.Encoding]::ASCII)
+        $proc = Start-Process -FilePath $wscriptExe -ArgumentList "//B //Nologo //E:JScript `"$probe`"" -PassThru -WindowStyle Hidden
+        $null = $proc.Handle
+        if (-not $proc.WaitForExit(10000)) {
+            try { $proc.Kill() } catch { }
+            return $false
+        }
+        return ($proc.ExitCode -eq 0)
+    } catch {
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Register-AutoUpdateSchedule {
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $psArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$InstalledScript`" -Quiet"
+    $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $useSilentWScript = Test-SilentWScript
+
+    if ($useSilentWScript) {
+        $taskExe = $wscriptExe
+        $taskArgs = "//B //Nologo //E:JScript `"$SilentLauncher`""
+    } else {
+        $taskExe = $psExe
+        $taskArgs = $psArgs
+    }
 
     # Method 1: Windows Scheduled Task via PowerShell cmdlets (no admin rights required).
     try {
         $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $action = New-ScheduledTaskAction -Execute $psExe -Argument $psArgs
+        $action = New-ScheduledTaskAction -Execute $taskExe -Argument $taskArgs
         $triggerLogon = New-ScheduledTaskTrigger -AtLogOn -User $userId
         $triggerLogon.Delay = 'PT1M'
-        $triggerHourly = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) `
-            -RepetitionInterval (New-TimeSpan -Hours 1) `
-            -RepetitionDuration (New-TimeSpan -Days 3650)
+
+        if ($useSilentWScript) {
+            $triggerHourly = New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours(1) `
+                -RepetitionInterval (New-TimeSpan -Hours 1) `
+                -RepetitionDuration (New-TimeSpan -Days 3650)
+            $triggers = @($triggerLogon, $triggerHourly)
+            $scheduleLabel = 'ScheduledTask (silent, at logon + every hour)'
+        } else {
+            # If Windows Script Host is disabled, only run at sign-in so a console window never pops up during work.
+            $triggers = @($triggerLogon)
+            $scheduleLabel = 'ScheduledTask (at Windows sign-in only)'
+        }
+
         $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet `
             -AllowStartIfOnBatteries `
@@ -146,25 +205,32 @@ function Register-AutoUpdateSchedule {
         Register-ScheduledTask `
             -TaskName $TaskName `
             -Action $action `
-            -Trigger @($triggerLogon, $triggerHourly) `
+            -Trigger $triggers `
             -Principal $principal `
             -Settings $settings `
             -Description 'Automatically checks GitHub Releases and updates the CRM -> IRIS browser extension.' `
             -Force | Out-Null
 
-        Write-Log "Scheduled Task '$TaskName' registered (at logon + every hour)."
-        return 'ScheduledTask'
+        Write-Log "Scheduled Task '$TaskName' registered ($scheduleLabel)."
+        return $scheduleLabel
     } catch {
         Write-Log "Register-ScheduledTask unavailable ($($_.Exception.Message)); trying schtasks fallback."
     }
 
     # Method 2: schtasks.exe fallback.
     try {
-        $tr = '\"' + $psExe + '\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"' + $InstalledScript + '\" -Quiet'
-        $out = & schtasks.exe /Create /TN $TaskName /SC HOURLY /MO 1 /TR $tr /F 2>&1
+        if ($useSilentWScript) {
+            $tr = '\"' + $wscriptExe + '\" //B //Nologo //E:JScript \"' + $SilentLauncher + '\"'
+            $out = & schtasks.exe /Create /TN $TaskName /SC HOURLY /MO 1 /TR $tr /F 2>&1
+            $scheduleLabel = 'Schtasks (silent, every hour)'
+        } else {
+            $tr = '\"' + $psExe + '\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"' + $InstalledScript + '\" -Quiet'
+            $out = & schtasks.exe /Create /TN $TaskName /SC ONLOGON /TR $tr /F 2>&1
+            $scheduleLabel = 'Schtasks (at Windows sign-in only)'
+        }
         if ($LASTEXITCODE -eq 0) {
-            Write-Log "Scheduled Task '$TaskName' registered via schtasks (every hour)."
-            return 'Schtasks'
+            Write-Log "Scheduled Task '$TaskName' registered via schtasks ($scheduleLabel)."
+            return $scheduleLabel
         }
         Write-Log "schtasks fallback failed: $out"
     } catch {
@@ -176,14 +242,14 @@ function Register-AutoUpdateSchedule {
     $lnkPath = Join-Path $startupDir $StartupShortcutName
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut($lnkPath)
-    $shortcut.TargetPath = $psExe
-    $shortcut.Arguments = $psArgs
+    $shortcut.TargetPath = $taskExe
+    $shortcut.Arguments = $taskArgs
     $shortcut.WorkingDirectory = $InstallRoot
     $shortcut.WindowStyle = 7
     $shortcut.Description = 'Auto-update CRM -> IRIS browser extension on sign-in'
     $shortcut.Save()
     Write-Log "Startup shortcut created at $lnkPath (checks on every Windows sign-in)."
-    return 'StartupShortcut'
+    return 'StartupShortcut (at Windows sign-in)'
 }
 
 function Remove-AutoUpdateSchedule {
