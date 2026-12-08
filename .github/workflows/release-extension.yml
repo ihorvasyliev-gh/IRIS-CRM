@@ -1,0 +1,99 @@
+name: Release Extension
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - claude/project-thread-74f3a2
+    paths:
+      - 'extension/**'
+      - 'scripts/**'
+      - '.github/workflows/release-extension.yml'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Overwrite release assets if the tag for the current manifest version already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-extension
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run tests
+        run: npm test
+
+      - name: Read extension version
+        id: meta
+        run: |
+          VERSION=$(node -e "const fs = require('node:fs'); const m = JSON.parse(fs.readFileSync('extension/manifest.json', 'utf8')); if (!/^\d+\.\d+(?:\.\d+){0,2}$/.test(m.version || '')) throw new Error('Invalid manifest version: ' + m.version); process.stdout.write(m.version);")
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Skip when version is already released
+        if: steps.meta.outputs.exists == 'true' && inputs.force != true
+        run: |
+          echo "Release ${{ steps.meta.outputs.tag }} already exists. Bump \"version\" in extension/manifest.json to publish a new release." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pack extension archive
+        if: steps.meta.outputs.exists != 'true' || inputs.force == true
+        run: |
+          node scripts/pack-extension.mjs dist
+          unzip -t dist/iris-crm-extension.zip
+
+      - name: Create or update GitHub Release
+        if: steps.meta.outputs.exists != 'true' || inputs.force == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          EXISTS: ${{ steps.meta.outputs.exists }}
+        run: |
+          ASSETS=(
+            dist/iris-crm-extension.zip
+            dist/version.json
+            scripts/windows/install-iris-crm.cmd
+            scripts/windows/uninstall-iris-crm.cmd
+            scripts/windows/update-iris-crm.ps1
+          )
+          if [ "$EXISTS" = "true" ]; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" --latest
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --target "${{ github.sha }}" \
+              --title "CRM -> IRIS ${TAG}" \
+              --generate-notes \
+              --latest
+          fi
+          SHA=$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('dist/version.json','utf8')).sha256)")
+          {
+            echo "### Published CRM -> IRIS ${TAG}"
+            echo ""
+            echo "- **SHA-256:** \`${SHA}\`"
+            echo "- **Windows 1-time installer:** https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install-iris-crm.cmd"
+          } >> "$GITHUB_STEP_SUMMARY"

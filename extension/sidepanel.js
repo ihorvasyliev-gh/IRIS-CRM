@@ -230,14 +230,14 @@ function isIrisUrl(url) {
   }
 }
 
-// ---------- Version & OneDrive Update Check ----------
+// ---------- Version & Folder Update Check ----------
 $('version').textContent = `v${chrome.runtime.getManifest().version}`;
 
 async function checkForUpdate() {
   try {
     const onDisk = await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json();
-    if (onDisk.version === chrome.runtime.getManifest().version) return;
-    $('update-text').textContent = `Version ${onDisk.version} is ready in the extension folder.`;
+    if (!onDisk?.version || onDisk.version === chrome.runtime.getManifest().version) return;
+    $('update-text').textContent = `Version ${onDisk.version} is ready.`;
     $('update-banner').hidden = false;
   } catch (error) {
     console.error(error);
@@ -246,6 +246,9 @@ async function checkForUpdate() {
 $('update-now').addEventListener('click', () => chrome.runtime.reload());
 checkForUpdate();
 setInterval(checkForUpdate, 10 * 60 * 1000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) checkForUpdate();
+});
 
 // ---------- Startup & Auth ----------
 async function start() {
