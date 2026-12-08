@@ -4,7 +4,9 @@ import {
   autoAddressQuery,
   buildSearchFilter,
   courseDateOf,
+  doesFormMatchStudent,
   fillIrisForm,
+  findIrisBatch,
   findIrisDuplicates,
   findIrisRegistrations,
   formatDate,
@@ -25,6 +27,7 @@ import {
   parseIsoDate,
   parseTypedDate,
   readIrisLookupOptions,
+  safeIrisUrl,
   sortEnrollments,
   toIrisFields,
   toIrishLocalPhone,
@@ -35,11 +38,36 @@ test('search: every word must match some field, unsafe characters dropped', () =
   assert.equal(buildSearchFilter('  '), '');
   assert.equal(
     buildSearchFilter('anna'),
+    'first_name.ilike.%anna%,last_name.ilike.%anna%,email.ilike.%anna%,eircode.ilike.%anna%,iris_id.ilike.%anna%',
+  );
+  assert.equal(
+    buildSearchFilter('anna', { includeIrisId: false }),
     'first_name.ilike.%anna%,last_name.ilike.%anna%,email.ilike.%anna%,eircode.ilike.%anna%',
   );
+  assert.match(buildSearchFilter('26/17-1/00987'), /iris_id\.ilike\.%26\/17-1\/00987%/);
+  assert.equal(matchesSearch({ first_name: 'Ahmed', iris_id: '26/17-1/00987' }, '17-1/00987'), true);
   const filter = buildSearchFilter('Anna, (Kowal)');
   assert.match(filter, /^and\(or\(first_name\.ilike\.%Anna%,.*\),or\(first_name\.ilike\.%Kowal%,.*\)\)$/);
   assert.doesNotMatch(filter, /Anna,%|\(Kowal|Kowal\)%/);
+});
+
+test('safeIrisUrl only allows https://*.dynamics.com links', () => {
+  assert.equal(
+    safeIrisUrl('https://sicap.crm4.dynamics.com/main.aspx?appid=1&pagetype=entityrecord&etn=contact&id=abc'),
+    'https://sicap.crm4.dynamics.com/main.aspx?appid=1&pagetype=entityrecord&etn=contact&id=abc',
+  );
+  assert.equal(safeIrisUrl('http://sicap.crm4.dynamics.com/main.aspx'), '');
+  assert.equal(safeIrisUrl('javascript:alert(1)'), '');
+  assert.equal(safeIrisUrl('https://dynamics.com.evil.com/main.aspx'), '');
+  assert.equal(safeIrisUrl(''), '');
+});
+
+test('doesFormMatchStudent verifies open IRIS individual matches CRM student', () => {
+  const stu = { first_name: 'Zoë', last_name: "O'Neill", email: 'zoe@example.ie', phone: '+353 87 123 4567' };
+  assert.equal(doesFormMatchStudent({ first: 'Other', last: 'Name', email: 'ZOE@example.ie', phone: '' }, stu), true);
+  assert.equal(doesFormMatchStudent({ first: 'Other', last: 'Name', email: '', phone: '0871234567' }, stu), true);
+  assert.equal(doesFormMatchStudent({ first: 'Zoe', last: 'ONeill', email: '', phone: '' }, stu), true);
+  assert.equal(doesFormMatchStudent({ first: 'Ahmed', last: 'Hirsi', email: 'a@x.ie', phone: '0869999999' }, stu), false);
 });
 
 test('search: a local phone number also matches the +353 form', () => {
@@ -672,6 +700,7 @@ test('all injected IRIS functions compile and run cleanly with zero outer closur
     assert.equal(rebuilt(openIrisNewForm)('contact').ok, true);
     assert.equal((await rebuilt(openIrisInterventionForRecord)('sic_int', 'contact', 'c1', 'Anna')).ok, true);
     assert.equal((await rebuilt(findIrisDuplicates)({ first: 'A', last: 'B' })).ok, false);
+    assert.equal((await rebuilt(findIrisBatch)([{ studentId: 's1', first: 'A', last: 'B' }])).ok, false);
     assert.equal((await rebuilt(findIrisRegistrations)('contact')).ok, false);
     assert.equal((await rebuilt(openIrisIntervention)('sic_int', { first: 'A', last: 'B' })).ok, false);
   });

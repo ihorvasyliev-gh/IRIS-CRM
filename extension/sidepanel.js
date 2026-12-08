@@ -2,9 +2,11 @@ import {
   autoAddressQuery,
   buildSearchFilter,
   courseDateOf,
+  doesFormMatchStudent,
   duplicateQuery,
   ECONOMIC_STATUS,
   EMPLOYMENT_LABELS,
+  findIrisBatch,
   findIrisDuplicates,
   findIrisRegistrations,
   fillIrisForm,
@@ -26,6 +28,7 @@ import {
   outcomeOptionFields,
   parseTypedDate,
   readIrisLookupOptions,
+  safeIrisUrl,
   sortEnrollments,
   toIrisFields,
   toIrishLocalPhone,
@@ -40,7 +43,8 @@ import {
 } from './occupations.js';
 
 const $ = (id) => document.getElementById(id);
-const COLUMNS = 'id, first_name, last_name, email, phone, address, eircode, dob, created_at';
+const COLUMNS = 'id, first_name, last_name, email, phone, address, eircode, dob, iris_id, iris_url, created_at';
+const LEGACY_COLUMNS = 'id, first_name, last_name, email, phone, address, eircode, dob, created_at';
 const OUTCOME_COLUMNS = 'is_working, started_month, field_of_work, employment_type, last_responded_at';
 const ENROLLMENT_COLUMNS = 'id, course_id, status, course_variant, invited_date, confirmed_date, completed_date, created_at';
 const FIELD_NAMES = {
@@ -89,6 +93,10 @@ let client = null;
 let channel = null;
 let outcomeChannel = null;
 let enrollmentChannel = null;
+let irisColumnsSupported = true;
+const irisSyncInFlight = new Set();
+let bulkSyncRunning = false;
+let bulkSyncCancel = false;
 
 // List & Queue state
 let listMode = 'all'; // 'all' | 'working' | 'courses'
@@ -154,6 +162,16 @@ let toastTimer = null;
 let actionBusy = false;
 let busyButton = null;
 let lastDuplicatesSig = '';
+
+const studentColumns = () => (irisColumnsSupported ? COLUMNS : LEGACY_COLUMNS);
+
+function isMissingIrisColumnError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '');
+  if (code !== '42703' && code !== 'PGRST204' && !/column|schema cache/i.test(msg)) return false;
+  return /iris_id|iris_url/i.test(msg);
+}
 
 // ---------- Screen & Theme Helpers ----------
 function showScreen(section) {
@@ -303,6 +321,8 @@ function enterMain() {
 }
 
 function leaveMain() {
+  bulkSyncCancel = true;
+  irisSyncInFlight.clear();
   if (channel) client.removeChannel(channel);
   if (outcomeChannel) client.removeChannel(outcomeChannel);
   if (enrollmentChannel) client.removeChannel(enrollmentChannel);
@@ -724,15 +744,26 @@ function showSearchError(message) {
 
 function syncFocusAfterSearch(query) {
   focusIndex = students.findIndex((x) => x.id === selectedId);
+  if (focusIndex >= 0 && currentStudent && students[focusIndex].id === currentStudent.id) {
+    currentStudent = students[focusIndex];
+    if (activeView === 'person') renderPersonCard(currentStudent);
+  }
   if (focusIndex < 0 && query.trim() && students.length) focusIndex = 0;
   if (activeView === 'person') updateQueueNav();
 }
 
 async function fetchAllStudents(query) {
-  let request = client.from('students').select(COLUMNS);
-  const filter = buildSearchFilter(query);
-  if (filter) request = request.or(filter);
-  const { data, error } = await request.order('created_at', { ascending: false }).limit(31);
+  const run = () => {
+    let request = client.from('students').select(studentColumns());
+    const filter = buildSearchFilter(query, { includeIrisId: irisColumnsSupported });
+    if (filter) request = request.or(filter);
+    return request.order('created_at', { ascending: false }).limit(31);
+  };
+  let { data, error } = await run();
+  if (error && irisColumnsSupported && isMissingIrisColumnError(error)) {
+    irisColumnsSupported = false;
+    ({ data, error } = await run());
+  }
   if (error) return { error };
   const rows = data || [];
   const hasMore = rows.length > 30;
@@ -744,12 +775,17 @@ async function fetchAllStudents(query) {
 }
 
 async function fetchWorking() {
-  const { data, error } = await client
+  const run = () => client
     .from('employment_status')
-    .select(`${OUTCOME_COLUMNS}, students(${COLUMNS})`)
+    .select(`${OUTCOME_COLUMNS}, students(${studentColumns()})`)
     .eq('is_working', true)
     .order('last_responded_at', { ascending: false, nullsFirst: false })
     .limit(500);
+  let { data, error } = await run();
+  if (error && irisColumnsSupported && isMissingIrisColumnError(error)) {
+    irisColumnsSupported = false;
+    ({ data, error } = await run());
+  }
   if (error) return { error };
   const list = [];
   for (const { students: person, ...outcome } of data || []) {
@@ -798,12 +834,17 @@ function applyWorkingFilterAndRender() {
 
 async function fetchCourseRoster(query) {
   if (!selectedCourseId) return { students: [], byStudent: new Map(), note: '' };
-  const { data, error } = await client
+  const run = () => client
     .from('enrollments')
-    .select(`${ENROLLMENT_COLUMNS}, students(${COLUMNS})`)
+    .select(`${ENROLLMENT_COLUMNS}, students(${studentColumns()})`)
     .eq('course_id', selectedCourseId)
     .order('created_at', { ascending: false })
     .limit(500);
+  let { data, error } = await run();
+  if (error && irisColumnsSupported && isMissingIrisColumnError(error)) {
+    irisColumnsSupported = false;
+    ({ data, error } = await run());
+  }
   if (error) return { error };
 
   const statusFiltered = (data || []).filter((row) => {
@@ -879,7 +920,15 @@ function renderResults() {
       nameEl.textContent = fullName(s);
       rowTop.append(nameEl);
 
-      // Right-hand contextual status pill
+      // Right-hand contextual status pills
+      const pills = [];
+      if (s.iris_id) {
+        const irisTag = document.createElement('span');
+        irisTag.className = listMode === 'all' ? 'row-pill ok iris-pill' : 'row-pill ok';
+        irisTag.textContent = listMode === 'all' ? `✓ ${s.iris_id}` : '✓ IRIS';
+        irisTag.title = `In IRIS: ${s.iris_id}`;
+        pills.push(irisTag);
+      }
       if (listMode === 'working' && outcome) {
         const pill = document.createElement('span');
         if (done) {
@@ -889,12 +938,20 @@ function renderResults() {
           pill.className = 'row-pill accent';
           pill.textContent = EMPLOYMENT_LABELS[outcome.employment_type];
         }
-        if (pill.textContent) rowTop.append(pill);
+        if (pill.textContent) pills.push(pill);
       } else if (listMode === 'courses' && cohort) {
         const pill = document.createElement('span');
         pill.className = `row-pill ${ENROLLMENT_STATUS_TONE[cohort.status] || 'muted'}`;
         pill.textContent = ENROLLMENT_STATUS_LABEL[cohort.status] || cohort.status;
-        rowTop.append(pill);
+        pills.push(pill);
+      }
+      if (pills.length === 1) {
+        rowTop.append(pills[0]);
+      } else if (pills.length > 1) {
+        const wrap = document.createElement('span');
+        wrap.className = 'row-pills';
+        wrap.append(...pills);
+        rowTop.append(wrap);
       }
 
       const sub = document.createElement('div');
@@ -1097,8 +1154,10 @@ function personIrisState(id) {
   const openNow = Boolean(
     formInfo.kind === 'individual' && formInfo.recordId && strongMatches.some((m) => m.id.toLowerCase() === formInfo.recordId),
   );
-  const inIris = strongMatches.length > 0;
-  return { check, strongMatches, inIris, openNow };
+  const s = (currentStudent && currentStudent.id === id) ? currentStudent : students.find((x) => x.id === id);
+  const inIrisCrm = Boolean(s && s.iris_id && String(s.iris_id).trim());
+  const inIris = strongMatches.length > 0 || inIrisCrm;
+  return { check, strongMatches, inIris, inIrisCrm, openNow };
 }
 
 function chooseInitialTab(s) {
@@ -1195,30 +1254,48 @@ function renderPersonCard(s) {
   const badges = [];
   const { check, inIris, openNow } = personIrisState(s.id);
   const doneSteps = progress.get(s.id) || new Set();
-  const irisPill = document.createElement('span');
+  const irisUrl = safeIrisUrl(s.iris_url);
   if (openNow) {
+    const irisPill = document.createElement('span');
     irisPill.className = 'status-pill ok';
     irisPill.textContent = '✓ Open in IRIS';
+    badges.push(irisPill);
   } else if (inIris) {
-    irisPill.className = 'status-pill ok';
-    irisPill.textContent = '✓ In IRIS';
-  } else if (doneSteps.has('individual')) {
-    irisPill.className = 'status-pill ok';
-    irisPill.textContent = '✓ Filled';
-  } else if (check && check.state === 'checking') {
-    irisPill.className = 'status-pill muted';
-    irisPill.textContent = 'Checking IRIS…';
-  } else if (check && check.state === 'done') {
-    irisPill.className = 'status-pill accent';
-    irisPill.textContent = 'Not in IRIS';
-  } else if (check && check.state === 'need-form') {
-    irisPill.className = 'status-pill warn';
-    irisPill.textContent = 'Open 1 record in IRIS';
-  } else if (check && check.state === 'error') {
-    irisPill.className = 'status-pill warn';
-    irisPill.textContent = 'IRIS check failed';
+    if (irisUrl) {
+      const link = document.createElement('a');
+      link.className = 'status-pill ok';
+      link.href = irisUrl;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.title = s.iris_id ? `Open ${s.iris_id} in IRIS` : 'Open in IRIS';
+      link.textContent = '✓ In IRIS ↗';
+      badges.push(link);
+    } else {
+      const irisPill = document.createElement('span');
+      irisPill.className = 'status-pill ok';
+      irisPill.textContent = '✓ In IRIS';
+      badges.push(irisPill);
+    }
+  } else {
+    const irisPill = document.createElement('span');
+    if (doneSteps.has('individual')) {
+      irisPill.className = 'status-pill ok';
+      irisPill.textContent = '✓ Filled';
+    } else if (check && check.state === 'checking') {
+      irisPill.className = 'status-pill muted';
+      irisPill.textContent = 'Checking IRIS…';
+    } else if (check && check.state === 'done') {
+      irisPill.className = 'status-pill accent';
+      irisPill.textContent = 'Not in IRIS';
+    } else if (check && check.state === 'need-form') {
+      irisPill.className = 'status-pill warn';
+      irisPill.textContent = 'Open 1 record in IRIS';
+    } else if (check && check.state === 'error') {
+      irisPill.className = 'status-pill warn';
+      irisPill.textContent = 'IRIS check failed';
+    }
+    if (irisPill.textContent) badges.push(irisPill);
   }
-  if (irisPill.textContent) badges.push(irisPill);
 
   const enrolls = studentEnrollments.get(s.id);
   if (Array.isArray(enrolls) && enrolls.length) {
@@ -1240,6 +1317,7 @@ function renderPersonCard(s) {
 
   // Click-to-copy facts
   const facts = [];
+  if (s.iris_id) facts.push(makeFactButton('IRIS ID', s.iris_id));
   const phone = toIrishLocalPhone(s.phone);
   if (phone) facts.push(makeFactButton('Phone', phone));
   if (s.email) facts.push(makeFactButton('Email', s.email));
@@ -1980,8 +2058,8 @@ async function refreshFormInfo(settle = false) {
     const others = (await getIrisTabs()).filter((t) => !active || t.id !== active.id);
     if (others.length) {
       info = { kind: 'elsewhere' };
-      // On a fresh install, learn schemas quietly from any open IRIS tab in the background.
-      if (!individualSchema || !registrationSchema) {
+      // On a fresh install (or upgrade from pre-irisId schema), learn schemas quietly from any open IRIS tab in the background.
+      if (!individualSchema || !individualSchema.f || !individualSchema.f.irisId || !registrationSchema) {
         for (const tab of others.slice(0, 4)) {
           try {
             const bg = await runInTab(tab.id, irisFormInfo, [individualEntity]);
@@ -1998,12 +2076,15 @@ async function refreshFormInfo(settle = false) {
     || info.isNew !== formInfo.isNew
     || (info.recordId || '') !== (formInfo.recordId || '')
     || (info.recordName || '') !== (formInfo.recordName || '')
+    || (info.irisId || '') !== (formInfo.irisId || '')
+    || (info.recordUrl || '') !== (formInfo.recordUrl || '')
     || (info.error || '') !== (formInfo.error || '');
   if (changed && !settle) {
     const same = pendingInfo
       && pendingInfo.kind === info.kind
       && pendingInfo.isNew === info.isNew
-      && (pendingInfo.recordId || '') === (info.recordId || '');
+      && (pendingInfo.recordId || '') === (info.recordId || '')
+      && (pendingInfo.irisId || '') === (info.irisId || '');
     pendingInfo = info;
     if (!same) return;
   }
@@ -2012,6 +2093,23 @@ async function refreshFormInfo(settle = false) {
   if (changed) {
     renderFormInfo();
     if (info.kind === 'intervention' && draft) refreshIrisLists();
+  }
+
+  // Auto-save Individual ID & direct link to CRM as soon as a matching Individual is saved in IRIS.
+  if (
+    currentStudent
+    && info.kind === 'individual'
+    && !info.isNew
+    && info.irisId
+    && doesFormMatchStudent(info.formPerson, currentStudent)
+  ) {
+    if (!currentStudent.iris_id || (currentStudent.iris_id === info.irisId && !currentStudent.iris_url && info.recordUrl)) {
+      saveIrisLinkToCrm(currentStudent, info.irisId, info.recordUrl);
+    }
+    const existingCheck = dupChecks.get(currentStudent.id);
+    if (existingCheck && existingCheck.state === 'done' && !existingCheck.matches.some(isStrongMatch)) {
+      checkDuplicates(currentStudent.id);
+    }
   }
 
   // Auto-run or auto-retry duplicate check when IRIS becomes ready or schema is learned.
@@ -2024,6 +2122,261 @@ async function refreshFormInfo(settle = false) {
     if (shouldCheck) checkDuplicates(selectedId);
   }
 }
+
+// ---------- CRM IRIS ID Sync ----------
+function applyStudentIrisLocally(studentId, irisId, irisUrl) {
+  const patch = (row) => {
+    if (!row || row.id !== studentId) return;
+    if (irisId) row.iris_id = irisId;
+    if (irisUrl) row.iris_url = irisUrl;
+  };
+  patch(currentStudent);
+  for (const s of students) patch(s);
+  for (const s of workingAll) patch(s);
+}
+
+async function saveIrisLinkToCrm(student, irisId, irisUrl, { silent = false, overwrite = false } = {}) {
+  const cleanId = String(irisId || '').trim();
+  const cleanUrl = safeIrisUrl(irisUrl) || null;
+  if (!client || !student || !cleanId || !irisColumnsSupported) return { ok: false };
+  if (student.iris_id === cleanId && (!cleanUrl || student.iris_url === cleanUrl)) return { ok: true, skipped: true };
+  if (!overwrite && student.iris_id && student.iris_id !== cleanId) return { ok: false, conflict: true };
+  if (irisSyncInFlight.has(student.id)) return { ok: false, busy: true };
+
+  irisSyncInFlight.add(student.id);
+  try {
+    const payload = { iris_id: cleanId };
+    if (cleanUrl) payload.iris_url = cleanUrl;
+    const { error } = await client.from('students').update(payload).eq('id', student.id);
+    if (error) {
+      if (isMissingIrisColumnError(error)) {
+        irisColumnsSupported = false;
+      } else if (!silent) {
+        showToast(`Could not save IRIS ID: ${error.message}`);
+      }
+      return { ok: false, error };
+    }
+    applyStudentIrisLocally(student.id, cleanId, cleanUrl);
+    if (!silent) showToast(`Saved IRIS ID ${cleanId} to CRM`);
+    if (activeView === 'list') renderResults();
+    if (currentStudent && currentStudent.id === student.id) {
+      lastDuplicatesSig = '';
+      renderPersonCard(currentStudent);
+      renderDuplicates();
+      renderTabs();
+    }
+    return { ok: true };
+  } finally {
+    irisSyncInFlight.delete(student.id);
+  }
+}
+
+function setBulkSyncProgress(text, pct = null, show = true) {
+  const wrap = $('iris-sync-progress');
+  wrap.hidden = !show;
+  $('iris-sync-text').textContent = text;
+  if (pct !== null) $('iris-sync-fill').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+async function ensureBulkSyncIrisTab() {
+  const active = await getActiveTab();
+  const irisTabs = await getIrisTabs();
+  const candidates = [];
+  if (active && isIrisUrl(active.url)) candidates.push(active);
+  for (const t of irisTabs) {
+    if (!candidates.some((c) => c.id === t.id)) candidates.push(t);
+  }
+  if (!candidates.length) return { error: 'Open IRIS in a browser tab first.' };
+  // Try learning individualSchema (or upgrading an older cached schema without f.irisId) from any open IRIS tab.
+  if (!individualSchema || !individualSchema.f || !individualSchema.f.irisId) {
+    for (const tab of candidates) {
+      try {
+        const info = await runInTab(tab.id, irisFormInfo, [individualEntity]);
+        if (info) absorbLearnedSchemas(info);
+        if (individualSchema && individualSchema.f && individualSchema.f.irisId) break;
+      } catch (e) {
+        // Ignore sleeping tab.
+      }
+    }
+  }
+  if (!individualSchema) {
+    return { error: 'Open any Individual record in IRIS once so the panel learns IRIS fields, then try again.' };
+  }
+  return { tab: candidates[0] };
+}
+
+async function runBulkIrisSync() {
+  if (bulkSyncRunning || !client) return;
+  bulkSyncRunning = true;
+  bulkSyncCancel = false;
+  const btn = $('iris-sync-btn');
+  const stopBtn = $('iris-sync-stop');
+  btn.disabled = true;
+  btn.textContent = 'Syncing…';
+  stopBtn.hidden = false;
+  stopBtn.disabled = false;
+
+  try {
+    setBulkSyncProgress('Checking CRM & IRIS…', 0, true);
+    // Probe whether migration 112 (iris_id / iris_url) has been applied.
+    const probe = await client.from('students').select('id, iris_id, iris_url').limit(1);
+    if (probe.error) {
+      if (isMissingIrisColumnError(probe.error)) {
+        irisColumnsSupported = false;
+        setBulkSyncProgress('Run migration 112 (iris_id / iris_url) in Supabase first.', 0, true);
+      } else {
+        setBulkSyncProgress(`CRM error: ${probe.error.message}`, 0, true);
+      }
+      return;
+    }
+    irisColumnsSupported = true;
+
+    const iris = await ensureBulkSyncIrisTab();
+    if (iris.error) {
+      setBulkSyncProgress(iris.error, 0, true);
+      return;
+    }
+
+    // Load every CRM student missing an iris_id or iris_url in bounded pages of 1000.
+    const toSync = [];
+    for (let from = 0; ; from += 1000) {
+      if (bulkSyncCancel) break;
+      const { data, error } = await client
+        .from('students')
+        .select(COLUMNS)
+        .or('iris_id.is.null,iris_url.is.null')
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: true })
+        .range(from, from + 999);
+      if (error) {
+        setBulkSyncProgress(`Could not load CRM students: ${error.message}`, 0, true);
+        return;
+      }
+      const rows = data || [];
+      toSync.push(...rows);
+      if (rows.length < 1000) break;
+    }
+
+    if (bulkSyncCancel) {
+      setBulkSyncProgress('Sync stopped.', 0, true);
+      return;
+    }
+    if (!toSync.length) {
+      setBulkSyncProgress('All CRM students already have an IRIS ID and link.', 100, true);
+      return;
+    }
+
+    const total = toSync.length;
+    const BATCH_SIZE = 8;
+    let checked = 0;
+    let linked = 0;
+    let ambiguous = 0;
+    let notFound = 0;
+    let errors = 0;
+
+    for (let i = 0; i < total; i += BATCH_SIZE) {
+      if (bulkSyncCancel) break;
+      const slice = toSync.slice(i, i + BATCH_SIZE);
+      const queries = slice.map((s) => ({ studentId: s.id, ...duplicateQuery(s) }));
+      let batchRes;
+      try {
+        batchRes = await runInTab(iris.tab.id, findIrisBatch, [queries, individualSchema]);
+      } catch (e) {
+        batchRes = { ok: false, error: String((e && e.message) || e) };
+      }
+
+      if (!batchRes || !batchRes.ok) {
+        errors += slice.length;
+        checked += slice.length;
+        setBulkSyncProgress(`Checked ${checked} / ${total} · ${linked} linked (${batchRes && batchRes.error ? batchRes.error : 'IRIS error'})`, Math.round((checked / total) * 100), true);
+        if (batchRes && (batchRes.error === 'no-form' || batchRes.error === 'not-individual')) break;
+        continue;
+      }
+
+      if (batchRes.schema) {
+        absorbLearnedSchemas({ kind: 'individual', entity: batchRes.schema.entity, individualSchema: batchRes.schema });
+      }
+
+      const byId = new Map(slice.map((s) => [s.id, s]));
+      for (const item of batchRes.results || []) {
+        if (bulkSyncCancel) break;
+        const stu = byId.get(item.studentId);
+        if (!stu) continue;
+        const matches = (item.strongMatches || []).filter((m) => m.irisId);
+        if (!matches.length) {
+          notFound++;
+          continue;
+        }
+        // Multiple distinct IRIS records matched — never guess in bulk mode.
+        const distinctIds = [...new Set(matches.map((m) => m.id.toLowerCase()))];
+        if (distinctIds.length > 1) {
+          ambiguous++;
+          continue;
+        }
+        const match = matches[0];
+        const cleanUrl = safeIrisUrl(match.url) || null;
+        if (!stu.iris_id) {
+          const payload = { iris_id: match.irisId };
+          if (cleanUrl) payload.iris_url = cleanUrl;
+          const { error } = await client.from('students').update(payload).eq('id', stu.id).is('iris_id', null);
+          if (error) {
+            errors++;
+          } else {
+            linked++;
+            applyStudentIrisLocally(stu.id, match.irisId, cleanUrl);
+          }
+        } else if (
+          stu.iris_id.trim().toLowerCase() === match.irisId.trim().toLowerCase()
+          && !stu.iris_url
+          && cleanUrl
+        ) {
+          const { error } = await client.from('students').update({ iris_url: cleanUrl }).eq('id', stu.id).is('iris_url', null);
+          if (error) {
+            errors++;
+          } else {
+            linked++;
+            applyStudentIrisLocally(stu.id, stu.iris_id, cleanUrl);
+          }
+        }
+      }
+
+      checked += slice.length;
+      const pct = Math.round((checked / total) * 100);
+      const parts = [`Scanning ${checked} / ${total}`, `${linked} linked`];
+      if (ambiguous) parts.push(`${ambiguous} multiple matches skipped`);
+      setBulkSyncProgress(parts.join(' · '), pct, true);
+    }
+
+    const summary = [
+      bulkSyncCancel ? `Stopped at ${checked}/${total}` : `Done (${checked} checked)`,
+      `${linked} linked`,
+      `${notFound} not in IRIS`,
+      ambiguous ? `${ambiguous} multiple matches skipped` : '',
+      errors ? `${errors} errors` : '',
+    ].filter(Boolean).join(' · ');
+    setBulkSyncProgress(summary, bulkSyncCancel ? Math.round((checked / total) * 100) : 100, true);
+    if (linked > 0) {
+      showToast(`Linked ${linked} IRIS ${linked === 1 ? 'ID' : 'IDs'} to CRM`);
+      runSearch();
+      if (currentStudent && activeView === 'person') {
+        lastDuplicatesSig = '';
+        renderPersonWorkspace();
+      }
+    }
+  } finally {
+    bulkSyncRunning = false;
+    bulkSyncCancel = false;
+    btn.disabled = false;
+    btn.textContent = 'Sync existing IRIS IDs';
+    stopBtn.hidden = true;
+  }
+}
+
+$('iris-sync-btn').addEventListener('click', () => { runBulkIrisSync(); });
+$('iris-sync-stop').addEventListener('click', () => {
+  bulkSyncCancel = true;
+  $('iris-sync-stop').disabled = true;
+});
 
 function renderFormInfo() {
   const bar = $('iris-bar');
@@ -2130,8 +2483,15 @@ async function checkDuplicates(id) {
     if (result.schema) {
       absorbLearnedSchemas({ kind: 'individual', entity: result.schema.entity, individualSchema: result.schema });
     }
-    const ids = [...new Set(result.matches.filter(isStrongMatch).map((m) => m.id))];
-    if (ids.length === 1) lookUpRegistrations(id, ids[0]);
+    const strongMatches = result.matches.filter(isStrongMatch);
+    const ids = [...new Set(strongMatches.map((m) => m.id))];
+    if (ids.length === 1) {
+      lookUpRegistrations(id, ids[0]);
+      const match = strongMatches[0];
+      if (match.irisId && (!s.iris_id || (s.iris_id === match.irisId && !s.iris_url && match.url))) {
+        saveIrisLinkToCrm(s, match.irisId, match.url);
+      }
+    }
   } else if (!result || result.error === 'no-form' || result.error === 'not-individual') {
     dupChecks.set(id, { state: 'need-form', confirmed });
   } else {
@@ -2176,12 +2536,19 @@ function makeExtLink(url, title = 'Open in new tab') {
   return a;
 }
 
+function matchDisplayTitle(m) {
+  const label = m.fullName && m.irisId && m.name === m.irisId
+    ? `${m.fullName} · ${m.irisId}`
+    : (m.irisId && m.name && m.name !== m.irisId ? `${m.name} · ${m.irisId}` : (m.name || m.irisId || '(no name)'));
+  return label;
+}
+
 function renderDuplicates() {
   const box = $('dup');
   const s = currentStudent;
   const found = selectedId ? dupChecks.get(selectedId) : null;
   const check = found || null;
-  const sig = JSON.stringify([selectedId, check, formInfo.kind, formInfo.recordId]);
+  const sig = JSON.stringify([selectedId, check, formInfo.kind, formInfo.recordId, s && s.iris_id, s && s.iris_url]);
   if (sig === lastDuplicatesSig) return;
   lastDuplicatesSig = sig;
 
@@ -2267,7 +2634,14 @@ function renderDuplicates() {
     const head = document.createElement('div');
     head.className = 'dup-head';
     const label = document.createElement('span');
-    label.textContent = '✓ This person’s record is open in IRIS right now.';
+    label.textContent = openMatch.irisId
+      ? `✓ Open in IRIS right now (${openMatch.irisId}).`
+      : '✓ This person’s record is open in IRIS right now.';
+    const rightBtns = document.createElement('div');
+    rightBtns.className = 'dup-match-actions';
+    if (s && irisColumnsSupported && openMatch.irisId && s.iris_id && s.iris_id !== openMatch.irisId) {
+      rightBtns.append(makeActionBtn('Update CRM ID', () => saveIrisLinkToCrm(s, openMatch.irisId, openMatch.url, { overwrite: true })));
+    }
     const goBtn = document.createElement('button');
     goBtn.type = 'button';
     goBtn.className = 'mini-btn';
@@ -2275,7 +2649,8 @@ function renderDuplicates() {
     const goOutcome = Boolean(outcome && outcome.is_working && !isFilled(s.id));
     goBtn.textContent = goOutcome ? 'Outcome →' : 'Interventions →';
     goBtn.addEventListener('click', () => switchTab(goOutcome ? 'outcome' : 'interventions', true));
-    head.append(label, goBtn);
+    rightBtns.append(goBtn);
+    head.append(label, rightBtns);
     box.replaceChildren(head);
     return;
   }
@@ -2299,7 +2674,7 @@ function renderDuplicates() {
     const nameEl = document.createElement('div');
     nameEl.className = 'dup-match-name';
     const isHere = Boolean(currentRecordId && m.id.toLowerCase() === currentRecordId);
-    nameEl.textContent = `${m.name || '(no name)'}${isHere ? ' (open now)' : ''}`;
+    nameEl.textContent = `${matchDisplayTitle(m)}${isHere ? ' (open now)' : ''}`;
     const sub = document.createElement('div');
     sub.className = 'dup-match-sub';
     const details = [m.email, m.phone, formatDate(m.dob)].filter(Boolean).join(' · ');
@@ -2309,6 +2684,13 @@ function renderDuplicates() {
 
     const actions = document.createElement('div');
     actions.className = 'dup-match-actions';
+    if (s && irisColumnsSupported && m.irisId && s.iris_id !== m.irisId) {
+      const linkBtn = makeActionBtn(
+        s.iris_id ? 'Update CRM ID' : 'Link to CRM',
+        () => saveIrisLinkToCrm(s, m.irisId, m.url, { overwrite: true }),
+      );
+      actions.append(linkBtn);
+    }
     if (!isHere) {
       const openBtn = document.createElement('button');
       openBtn.type = 'button';

@@ -7,17 +7,19 @@ const UNSAFE = /[,()%*\\"]/g;
  * Turns the search box text into one PostgREST `or` filter (or '' for none).
  * Each word must match some field, so "anna kowal" finds Anna Kowalska.
  */
-export function buildSearchFilter(query) {
+export function buildSearchFilter(query, { includeIrisId = true } = {}) {
   const words = String(query || '')
     .replace(UNSAFE, ' ')
     .trim()
     .split(/\s+/)
     .filter(Boolean);
 
+  const searchable = includeIrisId
+    ? ['first_name', 'last_name', 'email', 'eircode', 'iris_id']
+    : ['first_name', 'last_name', 'email', 'eircode'];
+
   const perWord = words.map((word) => {
-    const parts = ['first_name', 'last_name', 'email', 'eircode'].map(
-      (col) => `${col}.ilike.%${word}%`,
-    );
+    const parts = searchable.map((col) => `${col}.ilike.%${word}%`);
     const digits = word.replace(/\D/g, '');
     if (digits.length >= 3 && digits.length === word.replace(/[\s+\-]/g, '').length) {
       // Phones are stored as +353..., people type 087...
@@ -37,7 +39,7 @@ export function buildSearchFilter(query) {
  */
 export function matchesSearch(student, query) {
   const words = String(query || '').replace(UNSAFE, ' ').toLowerCase().trim().split(/\s+/).filter(Boolean);
-  const fields = ['first_name', 'last_name', 'email', 'eircode'].map((col) => String(student[col] || '').toLowerCase());
+  const fields = ['first_name', 'last_name', 'email', 'eircode', 'iris_id'].map((col) => String(student[col] || '').toLowerCase());
   const phone = String(student.phone || '').replace(/\D/g, '');
   return words.every((word) => {
     if (fields.some((field) => field.includes(word))) return true;
@@ -45,6 +47,43 @@ export function matchesSearch(student, query) {
     if (digits.length < 3 || digits.length !== word.replace(/[\s+\-]/g, '').length) return false;
     return phone.includes(digits.startsWith('0') ? '353' + digits.slice(1) : digits);
   });
+}
+
+/** Validates an IRIS (Dynamics 365) HTTPS record link; returns '' when unsafe or invalid. */
+export function safeIrisUrl(url) {
+  const raw = String(url || '').trim();
+  if (!raw || raw.length > 500) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return '';
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'dynamics.com' && !host.endsWith('.dynamics.com')) return '';
+    return parsed.toString();
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
+ * Checks whether the saved Individual open on the IRIS form corresponds to
+ * the selected CRM student, so an ID is never accidentally linked to another person.
+ */
+export function doesFormMatchStudent(formPerson, student) {
+  if (!formPerson || !student) return false;
+  const formEmail = String(formPerson.email || '').trim().toLowerCase();
+  const stuEmail = String(student.email || '').trim().toLowerCase();
+  if (formEmail && stuEmail && formEmail === stuEmail) return true;
+
+  const formTail = phoneTail(formPerson.phone);
+  const stuTail = phoneTail(student.phone);
+  if (formTail && stuTail && formTail === stuTail) return true;
+
+  const norm = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const f1 = norm(formPerson.first);
+  const l1 = norm(formPerson.last);
+  const f2 = norm(student.first_name);
+  const l2 = norm(student.last_name);
+  return Boolean(f1 && l1 && f1 === f2 && l1 === l2);
 }
 
 /** +353871234567 → 0871234567. Foreign numbers stay as they are. */
@@ -662,9 +701,9 @@ export function isStrongMatch(match) {
  * Runs inside the IRIS page (main world). Says which kind of form is open:
  * 'individual' (has First Name and Last Name), 'intervention' (has Intervention
  * Type), 'other' for any other form, 'page' for IRIS without a form, 'none' when not IRIS.
- * Also reports `recordId`, `recordName`, and — when on an individual or
- * intervention form — learns `individualSchema` / `registrationSchema` so fresh
- * installs start checking IRIS immediately without needing a separate step.
+ * Also reports `recordId`, `recordName`, `irisId`, `recordUrl`, `formPerson`, and — when
+ * on an individual or intervention form — learns `individualSchema` / `registrationSchema`
+ * so fresh installs start checking IRIS immediately without needing a separate step.
  */
 export function irisFormInfo(knownIndividualEntity = '') {
   const Xrm = window.Xrm;
@@ -683,6 +722,12 @@ export function irisFormInfo(knownIndividualEntity = '') {
   const entity = page.data.entity.getEntityName();
   const rawId = typeof page.data.entity.getId === 'function' ? page.data.entity.getId() : '';
   const recordId = String(rawId || '').replace(/[{}]/g, '').toLowerCase();
+  const valOf = (wantLabels) => {
+    const wanted = wantLabels.map(norm);
+    const c = withAttr.find((x) => wanted.includes(norm(x.getLabel())));
+    const a = c && c.getAttribute();
+    return a && typeof a.getValue === 'function' ? String(a.getValue() || '').trim() : '';
+  };
   let recordName = '';
   try {
     if (typeof page.data.entity.getPrimaryAttributeValue === 'function') {
@@ -691,13 +736,31 @@ export function irisFormInfo(knownIndividualEntity = '') {
   } catch (e) {
     // Ignore while the form is still initialising.
   }
-  if (!recordName && kind === 'individual') {
-    const valOf = (want) => {
-      const c = withAttr.find((x) => norm(x.getLabel()) === want);
-      const a = c && c.getAttribute();
-      return a && typeof a.getValue === 'function' ? String(a.getValue() || '').trim() : '';
-    };
-    recordName = `${valOf('firstname')} ${valOf('lastname')}`.trim();
+  let formPerson = null;
+  let irisId = '';
+  let recordUrl = '';
+  if (kind === 'individual') {
+    const first = valOf(['First Name']);
+    const last = valOf(['Last Name']);
+    const email = valOf(['Email']);
+    const phone = valOf(['Mobile No.', 'Mobile No', 'Mobile Phone']);
+    const full = `${first} ${last}`.trim();
+    if (!recordName) recordName = full;
+    if (first || last || email || phone) formPerson = { first, last, email, phone };
+    const rawIris = valOf(['Individual ID', 'IRIS ID', 'Participant ID']);
+    if (rawIris && !/^-+$/.test(rawIris)) {
+      irisId = rawIris;
+    } else if (!isNew && recordName && /\d/.test(recordName) && recordName.toLowerCase() !== full.toLowerCase()) {
+      irisId = recordName;
+    }
+    if (!isNew && recordId && entity) {
+      const ctx = Xrm.Utility && Xrm.Utility.getGlobalContext && Xrm.Utility.getGlobalContext();
+      const base = String((ctx && ctx.getClientUrl ? ctx.getClientUrl() : location.origin) || '').replace(/\/+$/, '');
+      const appId = new URLSearchParams(location.search).get('appid');
+      if (base) {
+        recordUrl = `${base}/main.aspx?${appId ? `appid=${encodeURIComponent(appId)}&` : ''}pagetype=entityrecord&etn=${entity}&id=${recordId}`;
+      }
+    }
   }
   const attrName = (wantLabels) => {
     const wanted = wantLabels.map(norm);
@@ -713,6 +776,7 @@ export function irisFormInfo(knownIndividualEntity = '') {
       email: attrName(['Email']),
       phone: attrName(['Mobile No.', 'Mobile No', 'Mobile Phone']),
       dob: attrName(['Date of Birth']),
+      irisId: attrName(['Individual ID', 'IRIS ID', 'Participant ID']),
     };
     if (f.first && f.last) individualSchema = { entity, f };
   }
@@ -748,6 +812,9 @@ export function irisFormInfo(knownIndividualEntity = '') {
     }
   }
   const out = { kind, isNew, entity, recordId, recordName };
+  if (irisId) out.irisId = irisId;
+  if (recordUrl) out.recordUrl = recordUrl;
+  if (formPerson) out.formPerson = formPerson;
   if (individualSchema) out.individualSchema = individualSchema;
   if (registrationSchema) out.registrationSchema = registrationSchema;
   return out;
@@ -757,8 +824,8 @@ export function irisFormInfo(knownIndividualEntity = '') {
  * Runs inside the IRIS page (main world). Looks for individuals with the same
  * email, the same phone (last 7 digits) or the same first and last name.
  * Field names are learnt from an open individual form or reused via `cached`.
- * Each match includes `id`, `entity`, `isCurrent` (true when it is the record
- * currently open in IRIS), `url`, and `why`.
+ * Each match includes `id`, `irisId`, `entity`, `isCurrent` (true when it is
+ * the record currently open in IRIS), `url`, and `why`.
  */
 export async function findIrisDuplicates(person, cached = null) {
   const Xrm = window.Xrm;
@@ -779,6 +846,7 @@ export async function findIrisDuplicates(person, cached = null) {
     email: attrName(['Email']),
     phone: attrName(['Mobile No.', 'Mobile No', 'Mobile Phone']),
     dob: attrName(['Date of Birth']),
+    irisId: attrName(['Individual ID', 'IRIS ID', 'Participant ID']),
   };
   let entity = f.first && f.last ? page.data.entity.getEntityName() : '';
   // Away from an individual's form, the field names learnt on one earlier are used.
@@ -812,7 +880,7 @@ export async function findIrisDuplicates(person, cached = null) {
       return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     };
     const ctx = Xrm.Utility.getGlobalContext();
-    const base = ctx && ctx.getClientUrl ? ctx.getClientUrl() : location.origin;
+    const base = String((ctx && ctx.getClientUrl ? ctx.getClientUrl() : location.origin) || '').replace(/\/+$/, '');
     const appId = new URLSearchParams(location.search).get('appid');
     const matches = found.entities
       .map((r) => {
@@ -823,11 +891,19 @@ export async function findIrisDuplicates(person, cached = null) {
         if (norm(r[f.first]) === norm(person.first) && norm(r[f.last]) === norm(person.last)) why.push('name');
         if (person.dob && dob === person.dob) why.push('date of birth');
         const id = String(r[meta.PrimaryIdAttribute] || '').replace(/[{}]/g, '');
+        const full = `${r[f.first] || ''} ${r[f.last] || ''}`.trim();
+        const primary = String(r[meta.PrimaryNameAttribute] || '').trim();
+        const rawIris = f.irisId ? String(r[f.irisId] || '').trim() : '';
+        const irisId = (rawIris && !/^-+$/.test(rawIris))
+          ? rawIris
+          : (primary && /\d/.test(primary) && primary.toLowerCase() !== full.toLowerCase() ? primary : '');
         return {
           id,
+          irisId,
           entity,
           isCurrent: Boolean(currentId && id.toLowerCase() === currentId),
-          name: r[meta.PrimaryNameAttribute] || `${r[f.first] || ''} ${r[f.last] || ''}`.trim(),
+          name: primary || full,
+          fullName: full,
           email: f.email ? r[f.email] || '' : '',
           phone: f.phone ? r[f.phone] || '' : '',
           dob,
@@ -837,6 +913,114 @@ export async function findIrisDuplicates(person, cached = null) {
       })
       .filter((m) => m.why.some((w) => w !== 'date of birth'));
     return { ok: true, matches, schema: { entity, f } };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
+/**
+ * Runs inside the IRIS page (main world). Looks up a small batch of CRM students
+ * in a single WebApi call and returns unambiguous strong matches (email, phone,
+ * or name + DOB) with each record's `irisId` and direct `url` for bulk syncing.
+ */
+export async function findIrisBatch(people, cached = null) {
+  const Xrm = window.Xrm;
+  if (!Xrm || !Xrm.WebApi || !Xrm.Utility) return { ok: false, error: 'no-form' };
+  const page = Xrm.Page;
+  const onForm = Boolean(page && page.ui && page.ui.controls && page.data && page.data.entity);
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const controls = onForm ? (page.ui.controls.get() || []).filter((c) =>
+    typeof c.getAttribute === 'function' && typeof c.getLabel === 'function' && c.getAttribute()) : [];
+  const attrName = (labels) => {
+    const wanted = labels.map(norm);
+    const control = controls.find((c) => wanted.includes(norm(c.getLabel())));
+    return control ? control.getAttribute().getName() : null;
+  };
+  let f = {
+    first: attrName(['First Name']),
+    last: attrName(['Last Name']),
+    email: attrName(['Email']),
+    phone: attrName(['Mobile No.', 'Mobile No', 'Mobile Phone']),
+    dob: attrName(['Date of Birth']),
+    irisId: attrName(['Individual ID', 'IRIS ID', 'Participant ID']),
+  };
+  let entity = f.first && f.last ? page.data.entity.getEntityName() : '';
+  if (!entity && cached && cached.entity && cached.f && cached.f.first && cached.f.last) ({ entity, f } = cached);
+  if (!entity) return { ok: false, error: onForm ? 'not-individual' : 'no-form' };
+  const batch = Array.isArray(people) ? people : [];
+  if (!batch.length) return { ok: true, results: [], schema: { entity, f } };
+  try {
+    const meta = await Xrm.Utility.getEntityMetadata(entity, []);
+    const odata = (text) => `'${String(text).replace(/'/g, "''")}'`;
+    const orSet = new Set();
+    for (const p of batch) {
+      if (p.email && f.email) orSet.add(`${f.email} eq ${odata(p.email)}`);
+      if (p.phoneTail && f.phone) {
+        orSet.add(`contains(${f.phone},${odata(p.phoneTail)})`);
+        orSet.add(`contains(${f.phone},${odata(`${p.phoneTail.slice(0, 3)} ${p.phoneTail.slice(3)}`)})`);
+      }
+      if (p.first && p.last && p.dob) {
+        orSet.add(`(${f.first} eq ${odata(p.first)} and ${f.last} eq ${odata(p.last)})`);
+      }
+    }
+    if (!orSet.size) {
+      return { ok: true, results: batch.map((p) => ({ studentId: p.studentId, strongMatches: [] })), schema: { entity, f } };
+    }
+    const columns = [...new Set([meta.PrimaryIdAttribute, meta.PrimaryNameAttribute, ...Object.values(f).filter(Boolean)])];
+    const found = await Xrm.WebApi.retrieveMultipleRecords(entity, `?$select=${columns.join(',')}&$filter=${[...orSet].join(' or ')}&$top=200`);
+
+    const digits = (s) => String(s || '').replace(/\D/g, '');
+    const day = (v) => {
+      if (!v) return '';
+      const s = String(v);
+      if (!s.includes('T')) return s.slice(0, 10);
+      const d = new Date(s);
+      return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    };
+    const ctx = Xrm.Utility.getGlobalContext();
+    const base = String((ctx && ctx.getClientUrl ? ctx.getClientUrl() : location.origin) || '').replace(/\/+$/, '');
+    const appId = new URLSearchParams(location.search).get('appid');
+    const records = (found.entities || []).map((r) => {
+      const id = String(r[meta.PrimaryIdAttribute] || '').replace(/[{}]/g, '');
+      const full = `${r[f.first] || ''} ${r[f.last] || ''}`.trim();
+      const primary = String(r[meta.PrimaryNameAttribute] || '').trim();
+      const rawIris = f.irisId ? String(r[f.irisId] || '').trim() : '';
+      const irisId = (rawIris && !/^-+$/.test(rawIris))
+        ? rawIris
+        : (primary && /\d/.test(primary) && primary.toLowerCase() !== full.toLowerCase() ? primary : '');
+      return {
+        id,
+        irisId,
+        name: primary || full,
+        fullName: full,
+        firstNorm: norm(r[f.first]),
+        lastNorm: norm(r[f.last]),
+        emailLower: f.email ? String(r[f.email] || '').trim().toLowerCase() : '',
+        phoneDigits: f.phone ? digits(r[f.phone]) : '',
+        dob: f.dob ? day(r[f.dob]) : '',
+        url: `${base}/main.aspx?${appId ? `appid=${encodeURIComponent(appId)}&` : ''}pagetype=entityrecord&etn=${entity}&id=${id}`,
+      };
+    });
+
+    const results = batch.map((p) => {
+      const pEmail = String(p.email || '').trim().toLowerCase();
+      const pFirst = norm(p.first);
+      const pLast = norm(p.last);
+      const strongMatches = [];
+      for (const r of records) {
+        const why = [];
+        if (pEmail && r.emailLower && r.emailLower === pEmail) why.push('email');
+        if (p.phoneTail && r.phoneDigits && r.phoneDigits.endsWith(p.phoneTail)) why.push('phone');
+        if (pFirst && pLast && r.firstNorm === pFirst && r.lastNorm === pLast) why.push('name');
+        if (p.dob && r.dob && r.dob === p.dob) why.push('date of birth');
+        const strong = why.includes('email') || why.includes('phone') || (why.includes('name') && why.includes('date of birth'));
+        if (strong) {
+          strongMatches.push({ id: r.id, irisId: r.irisId, name: r.name, fullName: r.fullName, url: r.url, why });
+        }
+      }
+      return { studentId: p.studentId, strongMatches };
+    });
+    return { ok: true, results, schema: { entity, f } };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }

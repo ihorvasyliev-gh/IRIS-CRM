@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   duplicateQuery,
+  findIrisBatch,
   findIrisDuplicates,
   findIrisRegistrations,
   irisFormInfo,
@@ -67,20 +68,47 @@ test('phone tail and the query from a student', () => {
   assert.equal(duplicateQuery({ first_name: 'A', dob: 'junk' }).dob, '');
 });
 
-test('which form is open (including recordId, recordName, and learned schemas)', async () => {
+test('which form is open (including recordId, recordName, irisId, recordUrl, and learned schemas)', async () => {
   assert.equal((await inPage(undefined, () => irisFormInfo())).kind, 'none');
   assert.equal((await inPage({}, () => irisFormInfo())).kind, 'page');
   const expectedSchema = {
     entity: 'contact',
-    f: { first: 'firstname', last: 'lastname', email: 'emailaddress1', phone: 'mobilephone', dob: 'birthdate' },
+    f: { first: 'firstname', last: 'lastname', email: 'emailaddress1', phone: 'mobilephone', dob: 'birthdate', irisId: null },
   };
   assert.deepEqual(await inPage(fakeForm({ labels: INDIVIDUAL }).Xrm, () => irisFormInfo()), {
     kind: 'individual', isNew: true, entity: 'contact', recordId: '', recordName: '', individualSchema: expectedSchema,
   });
+  // Saved individual where primary name is just a human name (not misread as an irisId).
   const savedInd = fakeForm({ labels: INDIVIDUAL, id: '{ABC-123}', formType: 2, primaryName: 'Anna Kowalska' }).Xrm;
   assert.deepEqual(await inPage(savedInd, () => irisFormInfo()), {
-    kind: 'individual', isNew: false, entity: 'contact', recordId: 'abc-123', recordName: 'Anna Kowalska', individualSchema: expectedSchema,
+    kind: 'individual',
+    isNew: false,
+    entity: 'contact',
+    recordId: 'abc-123',
+    recordName: 'Anna Kowalska',
+    recordUrl: 'https://sicap.crm4.dynamics.com/main.aspx?appid=app-1&pagetype=entityrecord&etn=contact&id=abc-123',
+    individualSchema: expectedSchema,
   });
+  // Saved individual with explicit Individual ID field (as in IRIS SICAP).
+  const withIrisId = fakeForm({
+    labels: [
+      ['Individual ID', 'sic_individualid', '26/17-1/00987'],
+      ['First Name', 'firstname', 'Ahmed'],
+      ['Last Name', 'lastname', 'Hirsi'],
+      ['Email', 'emailaddress1', 'ahmed@gmail.com'],
+      ['Mobile No.', 'mobilephone', '0872558645'],
+      ['Date of Birth', 'birthdate', ''],
+    ],
+    id: '{DEF-456}',
+    formType: 2,
+    primaryName: '26/17-1/00987',
+  }).Xrm;
+  const infoWithId = await inPage(withIrisId, () => irisFormInfo());
+  assert.equal(infoWithId.irisId, '26/17-1/00987');
+  assert.equal(infoWithId.recordUrl, 'https://sicap.crm4.dynamics.com/main.aspx?appid=app-1&pagetype=entityrecord&etn=contact&id=def-456');
+  assert.deepEqual(infoWithId.formPerson, { first: 'Ahmed', last: 'Hirsi', email: 'ahmed@gmail.com', phone: '0872558645' });
+  assert.equal(infoWithId.individualSchema.f.irisId, 'sic_individualid');
+
   const intervention = fakeForm({ labels: [['Action', 'a'], ['Intervention Type', 'b']], formType: 2, id: '{INT-1}' }).Xrm;
   assert.deepEqual(await inPage(intervention, () => irisFormInfo()), {
     kind: 'intervention', isNew: false, entity: 'contact', recordId: 'int-1', recordName: '',
@@ -100,9 +128,9 @@ test('which form is open (including recordId, recordName, and learned schemas)',
   assert.equal((await inPage(fakeForm({ labels: [['Name', 'n']] }).Xrm, () => irisFormInfo())).kind, 'other');
 });
 
-test('duplicates: searched by the form\'s own fields, matched, linked, and flags current open record', async () => {
+test('duplicates: searched by the form\'s own fields, matched, linked, extracts irisId, and flags current open record', async () => {
   const rows = [
-    { contactid: 'c1', fullname: 'Anna Kowalska', firstname: 'Anna', lastname: 'Kowalska', emailaddress1: 'ANNA@x.ie', mobilephone: '087 123 4567', birthdate: '1990-04-23' },
+    { contactid: 'c1', fullname: '26/17-1/00987', firstname: 'Anna', lastname: 'Kowalska', emailaddress1: 'ANNA@x.ie', mobilephone: '087 123 4567', birthdate: '1990-04-23' },
     { contactid: 'c2', fullname: 'Anna Kowalska', firstname: 'Anna', lastname: 'Kowalska', emailaddress1: 'other@x.ie', mobilephone: '0861111111', birthdate: '1985-01-01' },
     { contactid: 'self', fullname: 'This form', firstname: 'Anna', lastname: 'Kowalska' },
     { contactid: 'c3', fullname: 'Phone lookalike', firstname: 'Bob', lastname: 'B', mobilephone: '0851234567999' },
@@ -113,15 +141,15 @@ test('duplicates: searched by the form\'s own fields, matched, linked, and flags
   assert.equal(queries.length, 1);
   assert.match(queries[0], /^contact\?\$select=contactid,fullname,firstname,lastname,emailaddress1,mobilephone,birthdate&/);
   assert.match(queries[0], /emailaddress1 eq 'anna@x\.ie' or contains\(mobilephone,'1234567'\) or contains\(mobilephone,'123 4567'\) or \(firstname eq 'Anna' and lastname eq 'Kowalska'\)/);
-  assert.deepEqual(result.matches.map((m) => [m.name, m.why, m.isCurrent, m.entity]), [
-    ['Anna Kowalska', ['email', 'phone', 'name', 'date of birth'], false, 'contact'],
-    ['Anna Kowalska', ['name'], false, 'contact'],
-    ['This form', ['name'], true, 'contact'],
+  assert.deepEqual(result.matches.map((m) => [m.name, m.irisId, m.fullName, m.why, m.isCurrent, m.entity]), [
+    ['26/17-1/00987', '26/17-1/00987', 'Anna Kowalska', ['email', 'phone', 'name', 'date of birth'], false, 'contact'],
+    ['Anna Kowalska', '', 'Anna Kowalska', ['name'], false, 'contact'],
+    ['This form', '', 'Anna Kowalska', ['name'], true, 'contact'],
   ]);
   assert.equal(result.matches[0].url, 'https://sicap.crm4.dynamics.com/main.aspx?appid=app-1&pagetype=entityrecord&etn=contact&id=c1');
   assert.deepEqual(result.schema, {
     entity: 'contact',
-    f: { first: 'firstname', last: 'lastname', email: 'emailaddress1', phone: 'mobilephone', dob: 'birthdate' },
+    f: { first: 'firstname', last: 'lastname', email: 'emailaddress1', phone: 'mobilephone', dob: 'birthdate', irisId: null },
   });
   assert.equal(isStrongMatch(result.matches[0]), true);
   assert.equal(isStrongMatch(result.matches[1]), false);
@@ -135,7 +163,41 @@ test('duplicates: searched by the form\'s own fields, matched, linked, and flags
   const fromList = await inPage(listPageXrm, () => findIrisDuplicates(duplicateQuery(ANNA), result.schema));
   assert.equal(fromList.ok, true);
   assert.equal(fromList.matches.length, 3);
+  assert.equal(fromList.matches[0].irisId, '26/17-1/00987');
   assert.ok(fromList.matches.every((m) => m.isCurrent === false));
+});
+
+test('findIrisBatch: matches multiple students in one WebApi call with strong-match safety', async () => {
+  const rows = [
+    { contactid: 'r1', fullname: '26/17-1/00987', sic_id: '26/17-1/00987', firstname: 'Ahmed', lastname: 'Hirsi', emailaddress1: 'ahmed@gmail.com', mobilephone: '0872558645', birthdate: '1992-05-10' },
+    { contactid: 'r2', fullname: '26/17-1/00111', sic_id: '26/17-1/00111', firstname: 'Dup', lastname: 'Person', emailaddress1: 'dup@x.ie', mobilephone: '0861112222', birthdate: '1988-01-01' },
+    { contactid: 'r3', fullname: '26/17-1/00112', sic_id: '26/17-1/00112', firstname: 'Dup', lastname: 'Person', emailaddress1: 'dup@x.ie', mobilephone: '0861112222', birthdate: '1988-01-01' },
+    { contactid: 'r4', fullname: '26/17-1/00555', sic_id: '26/17-1/00555', firstname: 'John', lastname: 'Smith', emailaddress1: 'other@x.ie', mobilephone: '0850000000', birthdate: '1970-01-01' },
+  ];
+  const { Xrm, queries } = fakeForm({ labels: INDIVIDUAL, rows });
+  const listPageXrm = { Utility: Xrm.Utility, WebApi: Xrm.WebApi };
+  const schema = {
+    entity: 'contact',
+    f: { first: 'firstname', last: 'lastname', email: 'emailaddress1', phone: 'mobilephone', dob: 'birthdate', irisId: 'sic_id' },
+  };
+  const batch = [
+    { studentId: 'stu-1', ...duplicateQuery({ first_name: 'Ahmed', last_name: 'Hirsi', email: 'ahmed@gmail.com', phone: '+353872558645', dob: '1992-05-10' }) },
+    { studentId: 'stu-dup', ...duplicateQuery({ first_name: 'Dup', last_name: 'Person', email: 'dup@x.ie', phone: '', dob: '' }) },
+    { studentId: 'stu-weak', ...duplicateQuery({ first_name: 'John', last_name: 'Smith', email: 'john@x.ie', phone: '', dob: '1995-02-02' }) },
+    { studentId: 'stu-none', ...duplicateQuery({ first_name: 'Nobody', last_name: 'Here', email: 'none@x.ie', phone: '', dob: '' }) },
+  ];
+  const res = await inPage(listPageXrm, () => findIrisBatch(batch, schema));
+  assert.equal(res.ok, true);
+  assert.equal(queries.length, 1);
+  assert.equal(res.results.length, 4);
+  assert.equal(res.results[0].strongMatches.length, 1);
+  assert.equal(res.results[0].strongMatches[0].irisId, '26/17-1/00987');
+  assert.match(res.results[0].strongMatches[0].url, /id=r1$/);
+  // Two strong matches returned so bulk sync skips ambiguous records.
+  assert.equal(res.results[1].strongMatches.length, 2);
+  // Same name with different DOB/email/phone is NOT a strong match.
+  assert.equal(res.results[2].strongMatches.length, 0);
+  assert.equal(res.results[3].strongMatches.length, 0);
 });
 
 test('duplicates: quotes escaped, no form, not an individual form, IRIS error', async () => {

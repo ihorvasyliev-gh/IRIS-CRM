@@ -96,6 +96,19 @@
         </div>
 
         <div class="settings-group">
+          <span class="field-label">Sync IRIS IDs to CRM</span>
+          <p class="hint-xs">Pull Individual IDs &amp; direct links from IRIS for CRM students that don’t have one yet. Only unambiguous matches (email, phone, or name + DOB) are linked.</p>
+          <div class="sync-actions">
+            <button id="iris-sync-btn" type="button" class="mini-btn primary">Sync existing IRIS IDs</button>
+            <button id="iris-sync-stop" type="button" class="mini-btn" hidden>Stop</button>
+          </div>
+          <div id="iris-sync-progress" class="progress-row sync-progress" hidden>
+            <span id="iris-sync-text" class="progress-label"></span>
+            <div class="progress-track" aria-hidden="true"><div id="iris-sync-fill" class="progress-fill"></div></div>
+          </div>
+        </div>
+
+        <div class="settings-group">
           <span class="field-label">Browser memory &amp; IRIS</span>
           <p id="iris-diag" class="hint-xs"></p>
           <p id="memory-summary" class="hint-xs"></p>
@@ -123,7 +136,7 @@
       <div class="list-controls">
         <div class="search-wrap">
           <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M8.5 3a5.5 5.5 0 0 1 4.4 8.8l4 4-1.1 1.1-4-4A5.5 5.5 0 1 1 8.5 3Zm0 1.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z" fill="currentColor"/></svg>
-          <input id="search" type="text" placeholder="Name, email, phone or Eircode…" autocomplete="off" aria-controls="results" />
+          <input id="search" type="text" placeholder="Name, email, phone, Eircode or IRIS ID…" autocomplete="off" aria-controls="results" />
           <span id="search-spin" class="spin-dot" hidden aria-hidden="true"></span>
           <button id="search-clear" type="button" class="clear-btn" hidden aria-label="Clear search" title="Clear search">×</button>
           <kbd id="search-kbd" class="search-kbd" aria-hidden="true">/</kbd>
