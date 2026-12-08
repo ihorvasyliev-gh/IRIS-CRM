@@ -126,6 +126,21 @@ test('Windows installer and updater scripts are pure ASCII with CRLF and preserv
   assert.match(ps1, /SHA256/);
   assert.match(ps1, /\$rel -ieq 'config\.js'/);
   assert.match(ps1, /\$rel -ieq 'manifest\.json'/);
+  assert.match(ps1, /run-update-silent\.js/);
+  assert.match(ps1, /wscript\.exe/);
+  assert.match(ps1, /\/\/B \/\/Nologo \/\/E:JScript/);
+  assert.match(ps1, /shell\.Run\(cmd, 0, true\)/);
+  assert.match(ps1, /AddHours\(1\)/);
+
+  // Extract the generated JScript launcher lines and verify valid JavaScript syntax.
+  const jsBlockMatch = ps1.match(/\$silentJs = @\(\r\n([\s\S]*?)\r\n\s*\) -join/);
+  assert.ok(jsBlockMatch, 'silent JScript template block must exist');
+  const jsSource = jsBlockMatch[1]
+    .split('\r\n')
+    .map((line) => line.trim().replace(/^'/, '').replace(/',?$/, '').replace(/''/g, "'"))
+    .join('\n');
+  assert.doesNotThrow(() => new Function(jsSource), 'generated run-update-silent.js must be valid JS');
+  assert.match(jsSource, /var cmd = '"' \+ psExe \+ '" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' \+ ps1 \+ '" -Quiet';/);
 
   const installCmd = fs.readFileSync(path.join(winDir, 'install-iris-crm.cmd'), 'utf8');
   assert.match(installCmd, /\$env:UPDATER_PS1/, 'avoid single-quoted path interpolation for usernames with apostrophes');
