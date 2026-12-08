@@ -7,7 +7,7 @@ chrome.sidePanel
 chrome.runtime.onStartup.addListener(async () => {
   try {
     const onDisk = await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json();
-    if (onDisk.version !== chrome.runtime.getManifest().version) chrome.runtime.reload();
+    if (onDisk?.version && onDisk.version !== chrome.runtime.getManifest().version) chrome.runtime.reload();
   } catch (error) {
     console.error(error);
   }
