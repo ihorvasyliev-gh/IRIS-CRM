@@ -64,8 +64,8 @@ test('safeIrisUrl only allows https://*.dynamics.com links', () => {
 
 test('doesFormMatchStudent verifies open IRIS individual matches CRM student', () => {
   const stu = { first_name: 'Zoë', last_name: "O'Neill", email: 'zoe@example.ie', phone: '+353 87 123 4567' };
-  assert.equal(doesFormMatchStudent({ first: 'Other', last: 'Name', email: 'ZOE@example.ie', phone: '' }, stu), true);
-  assert.equal(doesFormMatchStudent({ first: 'Other', last: 'Name', email: '', phone: '0871234567' }, stu), true);
+  assert.equal(doesFormMatchStudent({ first: 'Other', last: 'Name', email: 'ZOE@example.ie', phone: '' }, stu), false);
+  assert.equal(doesFormMatchStudent({ first: 'Other', last: 'Name', email: '', phone: '0871234567' }, stu), false);
   assert.equal(doesFormMatchStudent({ first: 'Zoe', last: 'ONeill', email: '', phone: '' }, stu), true);
   assert.equal(doesFormMatchStudent({ first: 'Ahmed', last: 'Hirsi', email: 'a@x.ie', phone: '0869999999' }, stu), false);
 });
