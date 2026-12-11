@@ -14,6 +14,7 @@ import {
   interventionFields,
   irisFormInfo,
   isStrongMatch,
+  isLinkableMatch,
   isoDate,
   localDateParts,
   matchesSearch,
@@ -2275,6 +2276,7 @@ async function runBulkIrisSync() {
     let linked = 0;
     let ambiguous = 0;
     let notFound = 0;
+    let nameDiffers = 0;
     let errors = 0;
 
     for (let i = 0; i < total; i += BATCH_SIZE) {
@@ -2317,6 +2319,11 @@ async function runBulkIrisSync() {
           continue;
         }
         const match = matches[0];
+        // Email or phone alone may be a family member's record: leave those for a person to check
+        if (!isLinkableMatch(match)) {
+          nameDiffers++;
+          continue;
+        }
         const cleanUrl = safeIrisUrl(match.url) || null;
         if (!stu.iris_id) {
           const payload = { iris_id: match.irisId };
@@ -2347,6 +2354,7 @@ async function runBulkIrisSync() {
       const pct = Math.round((checked / total) * 100);
       const parts = [`Scanning ${checked} / ${total}`, `${linked} linked`];
       if (ambiguous) parts.push(`${ambiguous} multiple matches skipped`);
+      if (nameDiffers) parts.push(`${nameDiffers} name differs, check by hand`);
       setBulkSyncProgress(parts.join(' · '), pct, true);
     }
 
@@ -2355,6 +2363,7 @@ async function runBulkIrisSync() {
       `${linked} linked`,
       `${notFound} not in IRIS`,
       ambiguous ? `${ambiguous} multiple matches skipped` : '',
+      nameDiffers ? `${nameDiffers} name differs, check by hand` : '',
       errors ? `${errors} errors` : '',
     ].filter(Boolean).join(' · ');
     setBulkSyncProgress(summary, bulkSyncCancel ? Math.round((checked / total) * 100) : 100, true);
@@ -2491,7 +2500,7 @@ async function checkDuplicates(id) {
     if (ids.length === 1) {
       lookUpRegistrations(id, ids[0]);
       const match = strongMatches[0];
-      if (match.irisId && (!s.iris_id || (s.iris_id === match.irisId && !s.iris_url && match.url))) {
+      if (match.irisId && isLinkableMatch(match) && (!s.iris_id || (s.iris_id === match.irisId && !s.iris_url && match.url))) {
         saveIrisLinkToCrm(s, match.irisId, match.url);
       }
     }
@@ -2644,6 +2653,9 @@ function renderDuplicates() {
     rightBtns.className = 'dup-match-actions';
     if (s && irisColumnsSupported && openMatch.irisId && s.iris_id && s.iris_id !== openMatch.irisId) {
       rightBtns.append(makeActionBtn('Update CRM ID', () => saveIrisLinkToCrm(s, openMatch.irisId, openMatch.url, { overwrite: true })));
+    } else if (s && irisColumnsSupported && openMatch.irisId && !s.iris_id && !isLinkableMatch(openMatch)) {
+      // Not saved automatically (the name differs): the person confirms it is the same individual
+      rightBtns.append(makeActionBtn('Save ID to CRM', () => saveIrisLinkToCrm(s, openMatch.irisId, openMatch.url)));
     }
     const goBtn = document.createElement('button');
     goBtn.type = 'button';

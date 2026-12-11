@@ -7,6 +7,7 @@ import {
   findIrisRegistrations,
   irisFormInfo,
   isStrongMatch,
+  isLinkableMatch,
   openIrisIntervention,
   openIrisInterventionForRecord,
   openIrisNewForm,
@@ -345,4 +346,16 @@ test('registrations: no individual on the form, unknown table, not an interventi
   assert.deepEqual(await inPage(registrationForm({ individual: null }).Xrm, () => findIrisRegistrations('contact')), { ok: false, error: 'no-individual' });
   assert.deepEqual(await inPage(registrationForm().Xrm, () => findIrisRegistrations(null)), { ok: false, error: 'no-individual' });
   assert.deepEqual(await inPage(fakeForm({ labels: INDIVIDUAL }).Xrm, () => findIrisRegistrations('contact')), { ok: false, error: 'not-intervention' });
+});
+
+test('isLinkableMatch: only a name match plus email, phone or birth date is linked automatically', () => {
+  assert.equal(isLinkableMatch({ why: ['email', 'name'] }), true);
+  assert.equal(isLinkableMatch({ why: ['phone', 'name'] }), true);
+  assert.equal(isLinkableMatch({ why: ['name', 'date of birth'] }), true);
+  // A parent and a child often share one email or phone
+  assert.equal(isLinkableMatch({ why: ['email'] }), false);
+  assert.equal(isLinkableMatch({ why: ['phone'] }), false);
+  assert.equal(isLinkableMatch({ why: ['email', 'phone'] }), false);
+  assert.equal(isLinkableMatch({ why: ['name'] }), false);
+  assert.equal(isLinkableMatch({}), false);
 });

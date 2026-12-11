@@ -67,17 +67,11 @@ export function safeIrisUrl(url) {
 /**
  * Checks whether the saved Individual open on the IRIS form corresponds to
  * the selected CRM student, so an ID is never accidentally linked to another person.
+ * The name must match: family members often share one email or phone, so an
+ * email or phone match alone could be a parent's record.
  */
 export function doesFormMatchStudent(formPerson, student) {
   if (!formPerson || !student) return false;
-  const formEmail = String(formPerson.email || '').trim().toLowerCase();
-  const stuEmail = String(student.email || '').trim().toLowerCase();
-  if (formEmail && stuEmail && formEmail === stuEmail) return true;
-
-  const formTail = phoneTail(formPerson.phone);
-  const stuTail = phoneTail(student.phone);
-  if (formTail && stuTail && formTail === stuTail) return true;
-
   const norm = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const f1 = norm(formPerson.first);
   const l1 = norm(formPerson.last);
@@ -695,6 +689,16 @@ export function duplicateQuery(student) {
 export function isStrongMatch(match) {
   const why = match.why || [];
   return why.includes('email') || why.includes('phone') || (why.includes('name') && why.includes('date of birth'));
+}
+
+/**
+ * A match good enough to write its IRIS ID into the CRM without asking: the name
+ * matches, plus the email, the phone or the date of birth. Email or phone alone
+ * (isStrongMatch) is often a family member's record, so it only warns.
+ */
+export function isLinkableMatch(match) {
+  const why = match.why || [];
+  return why.includes('name') && (why.includes('email') || why.includes('phone') || why.includes('date of birth'));
 }
 
 /**
