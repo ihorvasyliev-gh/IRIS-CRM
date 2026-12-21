@@ -127,6 +127,12 @@ test('which form is open (including recordId, recordName, irisId, recordUrl, and
     date: 'sic_date',
   });
   assert.equal((await inPage(fakeForm({ labels: [['Name', 'n']] }).Xrm, () => irisFormInfo())).kind, 'other');
+  // Whose intervention it is, so another person's is never filled.
+  const linked = fakeForm({
+    labels: [['Intervention Type', 'b'], ['Action', 'a', [{ id: '{ACT-1}', name: 'Action', entityType: 'sic_action' }]], ['Individual', 'i', [{ id: '{ABC-123}', name: '26/17-1/00987', entityType: 'contact' }]]],
+  }).Xrm;
+  const linkedInfo = await inPage(linked, () => irisFormInfo('contact'));
+  assert.deepEqual([linkedInfo.isNew, linkedInfo.linkedId, linkedInfo.linkedName], [true, 'abc-123', '26/17-1/00987']);
 });
 
 test('duplicates: searched by the form\'s own fields, matched, linked, extracts irisId, and flags current open record', async () => {
