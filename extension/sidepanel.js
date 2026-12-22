@@ -28,6 +28,7 @@ import {
   outcomeNote,
   outcomeOptionFields,
   parseTypedDate,
+  sameOutcome,
   readIrisLookupOptions,
   safeIrisUrl,
   sortEnrollments,
@@ -48,6 +49,8 @@ const COLUMNS = 'id, first_name, last_name, email, phone, address, eircode, dob,
 const LEGACY_COLUMNS = 'id, first_name, last_name, email, phone, address, eircode, dob, created_at';
 const OUTCOME_COLUMNS = 'is_working, started_month, field_of_work, employment_type, last_responded_at';
 const ENROLLMENT_COLUMNS = 'id, course_id, status, course_variant, invited_date, confirmed_date, completed_date, created_at';
+/** The most rows Supabase returns for one request. */
+const MAX_ROWS = 1000;
 const FIELD_NAMES = {
   first_name: 'First Name',
   last_name: 'Last Name',
@@ -132,6 +135,7 @@ const registrationConfirmed = new Set();
 
 // Course intervention draft (per selected student)
 let selectedEnrollmentId = '';
+let coursePicked = false; // a course was preselected (or chosen) for this person
 let courseDateDraft = { iso: '', typed: '' };
 
 // Job outcome draft (per selected student)
@@ -172,6 +176,12 @@ function isMissingIrisColumnError(error) {
   const msg = String(error.message || '');
   if (code !== '42703' && code !== 'PGRST204' && !/column|schema cache/i.test(msg)) return false;
   return /iris_id|iris_url/i.test(msg);
+}
+
+// Whether a realtime change is about the person on screen (a deleted row comes without its student).
+function concernsSelected(change) {
+  const id = (change.new && change.new.student_id) || (change.old && change.old.student_id);
+  return Boolean(selectedId) && (!id || id === selectedId);
 }
 
 // ---------- Screen & Theme Helpers ----------
@@ -309,17 +319,17 @@ function enterMain() {
     .subscribe();
   outcomeChannel = client
     .channel('iris-outcomes')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'employment_status' }, () => {
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'employment_status' }, (change) => {
       refreshWorkingBadge();
       if (listMode === 'working') scheduleSearch();
-      if (selectedId) loadOutcome(selectedId);
+      if (concernsSelected(change)) loadOutcome(selectedId);
     })
     .subscribe();
   enrollmentChannel = client
     .channel('iris-enrollments')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'enrollments' }, () => {
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'enrollments' }, (change) => {
       if (listMode === 'courses') scheduleSearch();
-      if (selectedId) loadStudentEnrollments(selectedId);
+      if (concernsSelected(change)) loadStudentEnrollments(selectedId);
     })
     .subscribe();
 }
@@ -653,7 +663,7 @@ async function refreshWorkingBadge() {
       .from('employment_status')
       .select('student_id, last_responded_at')
       .eq('is_working', true)
-      .limit(500);
+      .limit(MAX_ROWS);
     if (error || !data) return;
     let pending = 0;
     for (const row of data) {
@@ -676,6 +686,11 @@ async function loadCoursesList() {
   if (res.error) {
     // Fallback if older DB lacks archived_at.
     res = await client.from('courses').select('id, name').order('name');
+  }
+  if (res.error) {
+    // Keeps coursesLoaded false: the next search tries again
+    $('course-select').replaceChildren(makeOption('', 'Could not load courses'));
+    return;
   }
   coursesLoaded = true;
   courses = res.data || [];
@@ -784,7 +799,7 @@ async function fetchWorking() {
     .select(`${OUTCOME_COLUMNS}, students(${studentColumns()})`)
     .eq('is_working', true)
     .order('last_responded_at', { ascending: false, nullsFirst: false })
-    .limit(500);
+    .limit(MAX_ROWS);
   let { data, error } = await run();
   if (error && irisColumnsSupported && isMissingIrisColumnError(error)) {
     irisColumnsSupported = false;
@@ -838,12 +853,16 @@ function applyWorkingFilterAndRender() {
 
 async function fetchCourseRoster(query) {
   if (!selectedCourseId) return { students: [], byStudent: new Map(), note: '' };
-  const run = () => client
-    .from('enrollments')
-    .select(`${ENROLLMENT_COLUMNS}, students(${studentColumns()})`)
-    .eq('course_id', selectedCourseId)
-    .order('created_at', { ascending: false })
-    .limit(500);
+  // The status is filtered by the database: a busy course has more enrollments than one answer holds
+  const run = () => {
+    const request = client
+      .from('enrollments')
+      .select(`${ENROLLMENT_COLUMNS}, students(${studentColumns()})`)
+      .eq('course_id', selectedCourseId);
+    return (courseStatus === 'all' ? request : request.eq('status', courseStatus))
+      .order('created_at', { ascending: false })
+      .limit(MAX_ROWS);
+  };
   let { data, error } = await run();
   if (error && irisColumnsSupported && isMissingIrisColumnError(error)) {
     irisColumnsSupported = false;
@@ -851,12 +870,7 @@ async function fetchCourseRoster(query) {
   }
   if (error) return { error };
 
-  const statusFiltered = (data || []).filter((row) => {
-    const s = Array.isArray(row.students) ? row.students[0] : row.students;
-    if (!s) return false;
-    if (courseStatus === 'all') return true;
-    return row.status === courseStatus;
-  });
+  const statusFiltered = (data || []).filter((row) => (Array.isArray(row.students) ? row.students[0] : row.students));
 
   // Collect distinct session dates for this course + status
   const dates = [...new Set(statusFiltered.map((row) => courseDateOf(row)).filter(Boolean))]
@@ -886,7 +900,7 @@ async function fetchCourseRoster(query) {
     byStudent.set(student.id, { ...row, course_name: (courses.find((c) => c.id === selectedCourseId) || {}).name || '' });
     list.push(student);
   }
-  const note = list.length ? `${list.length} ${list.length === 1 ? 'participant' : 'participants'}` : '';
+  const note = list.length ? `${list.length} ${list.length === 1 ? 'participant' : 'participants'}${(data || []).length === MAX_ROWS ? ` (newest ${MAX_ROWS} enrollments only)` : ''}` : '';
   return { students: list, byStudent, note };
 }
 
@@ -1064,6 +1078,7 @@ function select(id) {
   notesEditing = false;
   tabLockedByUser = false;
   selectedEnrollmentId = '';
+  coursePicked = false;
   courseDateDraft = { iso: '', typed: '' };
   $('course-date').value = '';
   $('course-date').classList.remove('bad');
@@ -1097,9 +1112,13 @@ async function loadStudentEnrollments(id) {
     .select(`${ENROLLMENT_COLUMNS}, courses(name)`)
     .eq('student_id', id)
     .order('created_at', { ascending: true });
+  const before = studentEnrollments.get(id);
   if (error) {
-    firstRegistered.set(id, undefined);
-    studentEnrollments.set(id, undefined);
+    // A failed reload keeps what is on screen
+    if (!before) {
+      firstRegistered.set(id, undefined);
+      studentEnrollments.set(id, undefined);
+    }
   } else {
     const rows = data || [];
     firstRegistered.set(id, rows[0] ? rows[0].created_at : null);
@@ -1108,13 +1127,26 @@ async function loadStudentEnrollments(id) {
       course_name: (Array.isArray(r.courses) ? r.courses[0] : r.courses)?.name || 'Course',
     })));
     studentEnrollments.set(id, normalized);
-    if (id === selectedId) autoPickCourseForStudent(normalized);
+    if (id === selectedId && !keepCourseChoice(before, normalized)) autoPickCourseForStudent(normalized);
   }
   if (id === selectedId) renderPersonWorkspace();
 }
 
+// A reload in the background must not undo the course and date chosen for this person.
+function keepCourseChoice(before, list) {
+  if (!coursePicked) return false;
+  if (!selectedEnrollmentId) return true;
+  const now = list.find((e) => e.id === selectedEnrollmentId);
+  if (!now) return false;
+  const was = (before || []).find((e) => e.id === selectedEnrollmentId);
+  // The date follows the CRM until it is typed over
+  if (was && courseDateDraft.iso === courseDateOf(was) && courseDateOf(now) !== courseDateOf(was)) pickCourseEnrollment(now);
+  return true;
+}
+
 function autoPickCourseForStudent(list) {
   if (!list.length) return;
+  coursePicked = true;
   // If user came from Courses queue, preselect that exact course enrollment.
   const cohort = listMode === 'courses' ? cohortEnrollments.get(selectedId) : null;
   const preferred = (cohort && list.find((e) => e.id === cohort.id))
@@ -1143,9 +1175,11 @@ async function loadOutcome(id) {
     .select(OUTCOME_COLUMNS)
     .eq('student_id', id)
     .limit(1);
-  outcomes.set(id, error ? undefined : (data[0] || null));
+  // A failed reload keeps the answer already on screen
+  outcomes.set(id, error ? outcomes.get(id) : (data[0] || null));
   if (id !== selectedId) return;
-  draft = null;
+  // Choices made for this answer stay; a new answer starts over
+  if (draft && !sameOutcome(draft.source, outcomes.get(id))) draft = null;
   maybeRefineInitialTab();
   renderPersonWorkspace();
   if (draft) refreshIrisLists();
@@ -1302,10 +1336,14 @@ function renderPersonCard(s) {
   }
 
   const enrolls = studentEnrollments.get(s.id);
-  if (Array.isArray(enrolls) && enrolls.length) {
+  // Not the ones they left or were refused
+  const courseCount = new Set((enrolls || [])
+    .filter((e) => e.status !== 'withdrawn' && e.status !== 'rejected')
+    .map((e) => e.course_id)).size;
+  if (courseCount) {
     const cPill = document.createElement('span');
     cPill.className = 'status-pill muted';
-    cPill.textContent = `${enrolls.length} ${enrolls.length === 1 ? 'course' : 'courses'}`;
+    cPill.textContent = `${courseCount} ${courseCount === 1 ? 'course' : 'courses'}`;
     badges.push(cPill);
   }
 
@@ -1535,6 +1573,7 @@ function newDraft(studentId, outcome) {
   const start = typedDate(monthStart(outcome.started_month));
   const d = {
     studentId,
+    source: outcome,
     text: (outcome.field_of_work || '').trim(),
     employmentType: outcome.employment_type,
     start,
@@ -1965,6 +2004,7 @@ function setBusyText(text) {
 async function runAction(button, initialText, fn) {
   if (actionBusy) return;
   actionBusy = true;
+  tabLockedByUser = true; // working here: a background check must not switch the tab
   busyButton = button;
   setActionButtonsDisabled(true);
   button.classList.add('busy');
@@ -2851,7 +2891,17 @@ async function ensureNewIndividualForm(report) {
 
 async function ensureInterventionForm(s, report) {
   const info = await readFormInfo();
-  if (info.kind === 'intervention') return true;
+  if (info.kind === 'intervention' && info.isNew) {
+    // Opened by hand, maybe from somebody else's record
+    const ids = personIrisState(s.id).strongMatches.map((m) => m.id.toLowerCase());
+    if (!info.linkedId || !ids.length || ids.includes(info.linkedId)) return true;
+    say(
+      report,
+      `The new intervention open in IRIS is for ${info.linkedName || 'someone else'}, not ${fullName(s)}. Nothing was filled. Close it, then press the button again.`,
+      'error',
+    );
+    return false;
+  }
 
   if (info.kind === 'none') {
     const others = await chrome.tabs.query({ url: 'https://*.dynamics.com/*' });
@@ -2895,12 +2945,16 @@ async function ensureInterventionForm(s, report) {
       return false;
     }
   } else {
-    // On an IRIS list/dashboard/other page: launch directly if we have a single strong match!
-    if (!dupChecks.has(s.id)) {
+    // On an IRIS list, dashboard, a saved intervention (never filled over) or another page: launch directly if we have a single strong match!
+    if ((dupChecks.get(s.id) || {}).state !== 'done') {
       setBusyText('Finding in IRIS…');
       await checkDuplicates(s.id);
     }
-    const { strongMatches } = personIrisState(s.id);
+    const { check, strongMatches } = personIrisState(s.id);
+    if (!check || check.state !== 'done') {
+      say(report, `Could not look up ${fullName(s)} in IRIS. Open their Individual record there, then press the button again.`, 'error');
+      return false;
+    }
     if (!strongMatches.length) {
       say(report, `${fullName(s)} is not in IRIS yet. Create and save their Individual record first.`, 'error', [
         makeActionBtn('Go to Individual tab', () => switchTab('individual', true), true),
@@ -2938,7 +2992,7 @@ async function ensureInterventionForm(s, report) {
   for (let waited = 0; waited < 20000; waited += 500) {
     await pause(500);
     const now = await readFormInfo();
-    if (now.kind === 'intervention') {
+    if (now.kind === 'intervention' && now.isNew) {
       await pause(1500);
       report.replaceChildren();
       formInfo = now;
@@ -2949,6 +3003,8 @@ async function ensureInterventionForm(s, report) {
   say(report, 'The new intervention form did not open in time. Open it manually, then press the button again.', 'error');
   return false;
 }
+
+const filledForText = (s, result) => `${result && result.ok ? 'IRIS form filled' : 'Could not fill the IRIS form'} for ${fullName(s)}`;
 
 async function fillFromPanel(report, buildFields, after, intervention = false, precheck = null, step = '') {
   const s = currentStudent;
@@ -2969,6 +3025,8 @@ async function fillFromPanel(report, buildFields, after, intervention = false, p
     });
     if (result && result.ok && after) await after(result, tab, s);
     if (step && result && result.ok && result.results.some((r) => r.status === 'filled')) markDone(s.id, step);
+    // The report belongs to this person: not under somebody picked meanwhile
+    if (s.id !== selectedId) return showToast(filledForText(s, result));
     renderReport(report, result, {}, step);
   } catch (e) {
     renderReport(report, { ok: false, error: String(e && e.message || e) });
@@ -3057,10 +3115,12 @@ $('int-course').addEventListener('click', () => {
     return;
   }
   courseDateDraft = parsed ? typedDate(parsed) : { iso: '', typed: '' };
+  // Kept from the click: another person can be picked while the IRIS form opens
+  const courseDate = courseDateDraft.iso || null;
   runAction($('int-course'), 'Checking IRIS…', () =>
     fillFromPanel(
       $('int-report'),
-      (_s, at) => interventionFields('course', at, new Date(), staffName, courseDateDraft.iso || null),
+      (_s, at) => interventionFields('course', at, new Date(), staffName, courseDate),
       null,
       true,
       null,
@@ -3105,20 +3165,23 @@ function rememberOutcomeChoices(sent, results) {
 
 async function fillOutcome() {
   if (!draft || !currentStudent) return;
+  // Another person can be picked while the IRIS form opens: this answer is still the one to fill
+  const own = draft;
+  const person = currentStudent;
   const report = $('outcome-report');
   try {
-    if (!(await ensureInterventionForm(currentStudent, report))) return;
+    if (!(await ensureInterventionForm(person, report))) return;
     setBusyText('Reading IRIS lists…');
     await refreshIrisLists();
-    if (!draft) return;
+    if (own !== draft) suggestInto(own);
     setBusyText('Filling outcome…');
     const sent = {
-      ...draft,
-      startDate: draft.start.iso,
-      interventionDate: draft.intervention.iso,
+      ...own,
+      startDate: own.start.iso,
+      interventionDate: own.intervention.iso,
       staffName,
-      economicStatus: draft.economicStatus,
-      caseNotes: draft.caseNotesEdited ? draft.caseNotes : undefined,
+      economicStatus: own.economicStatus,
+      caseNotes: own.caseNotesEdited ? own.caseNotes : undefined,
     };
     const result = await runInIris(fillIrisForm, [outcomeFields(sent)]);
     if (result && result.ok) {
@@ -3134,7 +3197,8 @@ async function fillOutcome() {
         renderPersonWorkspace();
       }
     }
-    const econHint = draft.employmentType === 'ce_tus'
+    if (person.id !== selectedId) return showToast(filledForText(person, result));
+    const econHint = own.employmentType === 'ce_tus'
       ? 'CE / TUS: choose Current Economic Status above or on the form'
       : 'not set in CRM — choose Current Economic Status above or on the form';
     renderReport(report, result, {

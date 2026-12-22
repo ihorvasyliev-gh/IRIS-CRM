@@ -28,6 +28,7 @@ import {
   parseTypedDate,
   readIrisLookupOptions,
   safeIrisUrl,
+  sameOutcome,
   sortEnrollments,
   toIrisFields,
   toIrishLocalPhone,
@@ -706,3 +707,11 @@ test('all injected IRIS functions compile and run cleanly with zero outer closur
   });
 });
 
+test('sameOutcome: only a different answer counts as new', () => {
+  const row = { is_working: true, started_month: '2026-03', field_of_work: 'Lidl', employment_type: 'part_time', last_responded_at: '2026-04-01T10:00:00Z' };
+  assert.equal(sameOutcome(row, { ...row, notes: 'called' }), true);
+  assert.equal(sameOutcome({ ...row, started_month: null }, { ...row, started_month: undefined }), true);
+  assert.equal(sameOutcome(row, { ...row, last_responded_at: '2026-05-01T10:00:00Z' }), false);
+  assert.equal(sameOutcome(row, null), false);
+  assert.equal(sameOutcome(undefined, undefined), false);
+});

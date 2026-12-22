@@ -306,6 +306,13 @@ export function outcomeFields({
   ];
 }
 
+/** Whether two `employment_status` rows say the same: a call note or a colleague's edit elsewhere is not a new answer. */
+export function sameOutcome(a, b) {
+  if (!a || !b) return false;
+  return ['is_working', 'started_month', 'field_of_work', 'employment_type', 'last_responded_at']
+    .every((field) => (a[field] ?? null) === (b[field] ?? null));
+}
+
 /** Best date ('YYYY-MM-DD') for a CRM course enrollment: completed → confirmed → invited → ''. */
 export function courseDateOf(enrollment) {
   if (!enrollment) return '';
@@ -708,6 +715,7 @@ export function isLinkableMatch(match) {
  * Also reports `recordId`, `recordName`, `irisId`, `recordUrl`, `formPerson`, and — when
  * on an individual or intervention form — learns `individualSchema` / `registrationSchema`
  * so fresh installs start checking IRIS immediately without needing a separate step.
+ * On an intervention form `linkedId` and `linkedName` are the individual it belongs to.
  */
 export function irisFormInfo(knownIndividualEntity = '') {
   const Xrm = window.Xrm;
@@ -785,7 +793,16 @@ export function irisFormInfo(knownIndividualEntity = '') {
     if (f.first && f.last) individualSchema = { entity, f };
   }
   let registrationSchema = null;
+  let linked = null;
   if (kind === 'intervention' && knownIndividualEntity) {
+    for (const c of withAttr) {
+      const a = c.getAttribute();
+      const v = a && typeof a.getValue === 'function' ? a.getValue() : null;
+      if (Array.isArray(v) && v[0] && v[0].entityType === knownIndividualEntity) {
+        linked = v[0];
+        break;
+      }
+    }
     const attrOf = (label) => {
       const c = withAttr.find((x) => norm(x.getLabel()) === norm(label));
       return c ? c.getAttribute() : null;
@@ -821,6 +838,10 @@ export function irisFormInfo(knownIndividualEntity = '') {
   if (formPerson) out.formPerson = formPerson;
   if (individualSchema) out.individualSchema = individualSchema;
   if (registrationSchema) out.registrationSchema = registrationSchema;
+  if (linked && linked.id) {
+    out.linkedId = String(linked.id).replace(/[{}]/g, '').toLowerCase();
+    out.linkedName = String(linked.name || '').trim();
+  }
   return out;
 }
 
