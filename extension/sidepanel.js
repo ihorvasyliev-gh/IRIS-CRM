@@ -1895,7 +1895,8 @@ async function runInTab(tabId, func, args) {
 
 async function runInIris(func, args, { anyTab = false } = {}) {
   const { tab } = await findIrisTab({ anyTab });
-  if (!tab) return { ok: false, error: 'no-form' };
+  // A person's details go to IRIS only, never to another page that happens to be open
+  if (!tab || !isIrisUrl(tab.url)) return { ok: false, error: 'no-form' };
   return runInTab(tab.id, func, args);
 }
 
@@ -3017,6 +3018,10 @@ async function fillFromPanel(report, buildFields, after, intervention = false, p
     }
     setBusyText('Filling fields…');
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || !isIrisUrl(tab.url)) {
+      renderReport(report, { ok: false, error: 'no-form' });
+      return;
+    }
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       world: 'MAIN',
